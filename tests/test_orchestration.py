@@ -1,4 +1,7 @@
+import json
+
 import pytest
+import requests
 from unittest.mock import MagicMock, patch
 from triage_core.orchestration import ProjectManager
 from triage_core.work_orders import WorkOrder
@@ -15,6 +18,77 @@ class DummyWorker:
         out = self.outputs[min(self.call_count, len(self.outputs) - 1)]
         self.call_count += 1
         return out
+
+
+def test_unavailable_desktop_workers_leave_required_work_incomplete(monkeypatch):
+    import triage_core.worker_registry as worker_registry
+
+    ordinary_factory = MagicMock(side_effect=AssertionError("Unexpected default factory"))
+    monkeypatch.setattr(worker_registry, "create_backend", ordinary_factory)
+    desktop_factory = MagicMock(return_value=None)
+
+    pm = ProjectManager(backend_factory=desktop_factory)
+    result = pm.dispatch_task("Synthetic work", [], ["implementer"])
+
+    assert desktop_factory.called
+    ordinary_factory.assert_not_called()
+    assert result["evaluation"]["local_result_status"] == "insufficient"
+
+
+@pytest.mark.parametrize("fallback_allowed", [True, False])
+def test_desktop_worker_primary_and_fallback_require_binding(
+    monkeypatch, tmp_path, fallback_allowed
+):
+    from triage_core.config import default_config
+    from triage_core.ui.local_runtime import connect_local_worker
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(default_config, "get_ledger_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(default_config, "get_worker_config", lambda _role: {
+        "backend": "lmstudio", "model": "primary-fixture"
+    })
+    monkeypatch.setattr(default_config, "get_global", lambda _section, key, default: {
+        "default_type": "ollama", "default_model": "fallback-fixture"
+    }.get(key, default))
+    monkeypatch.setenv("TRIAGE_SUPERVISOR_BASE_URL", "http://example.invalid:1234/v1")
+    monkeypatch.setenv("TRIAGE_OLLAMA_BASE_URL", (
+        "http://127.0.0.1:11434" if fallback_allowed else "not-a-url"
+    ))
+    calls = []
+
+    def send(adapter, request, **settings):
+        assert request.url.startswith("http://127.0.0.1:11434/")
+        calls.append(request)
+        if request.method == "GET":
+            body = {"models": [{"name": "fallback-fixture"}]}
+        else:
+            body = {"message": {"content": '{"repaired_code":"x = 1"}'}}
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(body).encode()
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    monkeypatch.setattr("triage_core.orchestration.ValidatorTools.run", lambda *a, **kw: [
+        ValidationResult(passed=True, validator="synthetic")
+    ])
+
+    pm = ProjectManager(backend_factory=connect_local_worker)
+    result = pm.dispatch_task("Synthetic work", [], ["implementer"])
+
+    worker = pm.registry.get_worker("implementer")
+    if fallback_allowed:
+        assert worker.backend_type == "ollama"
+        assert worker.model == "fallback-fixture"
+        assert [(r.method, r.suffix) for r in worker.backend.transport.sends] == [
+            ("GET", "api/tags"), ("POST", "api/chat")
+        ]
+        assert any(r.method == "POST" for r in calls)
+    else:
+        assert calls == []
+        assert worker is None
+        assert result["evaluation"]["local_result_status"] == "insufficient"
 
 def test_dispatch_task_success():
     pm = ProjectManager()

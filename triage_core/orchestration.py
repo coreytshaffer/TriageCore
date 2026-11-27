@@ -3,7 +3,7 @@ import uuid
 import json
 from typing import List, Dict, Any, Optional, Tuple
 from .work_orders import TaskBoard, WorkOrder
-from .worker_registry import WorkerRegistry
+from .worker_registry import WorkerBackendFactory, WorkerRegistry
 from .project_steward import ProjectSteward
 from .config import default_config
 from .validator_tools import ValidatorTools
@@ -50,9 +50,11 @@ def _compute_file_chunks(
 
 
 class ProjectManager:
-    def __init__(self):
+    def __init__(self, *, backend_factory: Optional[WorkerBackendFactory] = None):
         self.board = TaskBoard()
-        self.registry = WorkerRegistry()
+        self.registry = (
+            WorkerRegistry() if backend_factory is None else WorkerRegistry(backend_factory=backend_factory)
+        )
         self.budgets = default_config.global_config.get("budgets", {})
         self.steward = ProjectSteward(budgets=self.budgets)
 

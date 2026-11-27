@@ -4,9 +4,10 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import requests
 
 from triage_core import sustainability
-from triage_core.backends import BackendResponse
+from triage_core.backends import create_legacy_local_backend
 from triage_core.task_ledger import TaskLedger
 from triage_core.ui import app
 
@@ -19,20 +20,58 @@ class InlineThread:
         self.target()
 
 
+@pytest.mark.parametrize("runner", ["local", "pipeline"])
+def test_triagedesk_draft_refuses_a_backend_without_a_guard(monkeypatch, runner):
+    monkeypatch.setattr(app, "threading", SimpleNamespace(Thread=InlineThread))
+    monkeypatch.setattr(sustainability, "PowerSampler", Mock())
+    backend = Mock(name="synthetic backend")
+    backend.generate.side_effect = RuntimeError("Synthetic test tripwire")
+    ui = Mock(active_backend=backend)
+
+    getattr(app.TriageDeskApp, f"_dispatch_{runner}")(
+        ui, "synthetic-id", "Synthetic draft", [], SimpleNamespace(risk_level="low")
+    )
+
+    backend.generate.assert_not_called()
+    ui.ledger.append_event.assert_not_called()
+    assert "verified local engine" in ui.status_label.configure.call_args.kwargs["text"]
+
+
+@pytest.mark.parametrize("runner", ["local", "pipeline"])
+def test_triagedesk_draft_refuses_a_changed_bound_endpoint(monkeypatch, runner):
+    from triage_core.ui.local_runtime import capture_local_model
+
+    backend = create_legacy_local_backend("ollama", "fixture", "http://127.0.0.1:11434")
+    assert capture_local_model(backend) is not None
+    backend.base_url = "http://127.0.0.1:11435"
+    adapter = Mock(side_effect=AssertionError("Unexpected adapter send"))
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", adapter)
+    ui = Mock(active_backend=backend)
+
+    getattr(app.TriageDeskApp, f"_dispatch_{runner}")(
+        ui, "synthetic-id", "Synthetic draft", [], SimpleNamespace(risk_level="low")
+    )
+
+    adapter.assert_not_called()
+    assert not backend.transport.sends
+    assert backend.transport.refusal == "destination_binding_mismatch"
+    ui.ledger.append_event.assert_not_called()
+
+
 @pytest.mark.parametrize(
-    ("prompt", "risk", "raw", "metrics_model"),
+    ("runner", "prompt", "risk", "raw", "metrics_model"),
     [
-        ("Read the draft notes", "low", {"model": "served-model"}, "served-model"),
-        ("Review deployment notes", "medium", {}, "configured-model"),
+        ("pipeline", "Read the draft notes", "low", {"model": "served-model"}, "served-model"),
+        ("pipeline", "Review deployment notes", "medium", {}, "configured-model"),
+        ("local", "Read the draft notes", "low", {"model": "served-model"}, "served-model"),
     ],
-    ids=["low-risk-completes", "medium-risk-hands-off"],
+    ids=["pipeline-low-risk", "pipeline-medium-risk", "local-draft"],
 )
-def test_auto_pipeline_records_draft_and_reaches_next_step(
-    tmp_path, monkeypatch, prompt, risk, raw, metrics_model
+def test_triagedesk_records_draft_and_reaches_next_step(
+    tmp_path, monkeypatch, runner, prompt, risk, raw, metrics_model
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(app.default_config, "get_ledger_dir", lambda: "ledger")
-    monkeypatch.setattr(app, "threading", SimpleNamespace(Thread=InlineThread))
     monkeypatch.setattr(app.PowerMonitor, "get_status", lambda: {"has_battery": False})
     monkeypatch.setattr(sustainability, "PowerSampler", Mock())
     monkeypatch.setattr(sustainability, "integrate_energy_kwh", lambda *_: (0.001, 300.0, "fixture"))
@@ -53,31 +92,56 @@ def test_auto_pipeline_records_draft_and_reaches_next_step(
     ui.review_timers = {}
     ui._context_runner_label = app.TriageDeskApp._context_runner_label
     ui._model_label = MethodType(app.TriageDeskApp._model_label, ui)
-    ui._dispatch_pipeline = MethodType(app.TriageDeskApp._dispatch_pipeline, ui)
-    ui.active_backend = SimpleNamespace(
-        name="fake",
-        model="configured-model",
-        generate=Mock(
-            side_effect=[
-                BackendResponse(text="docs_update", raw={}),
-                BackendResponse(
-                    text="Example draft text",
-                    raw=raw,
-                    usage={"prompt_tokens": 9, "completion_tokens": 4},
-                ),
-            ]
-        ),
+    ui._backend_label = MethodType(app.TriageDeskApp._backend_label, ui)
+    ui._runtime_trace = MethodType(app.TriageDeskApp._runtime_trace, ui)
+    ui._worker_pool_label.return_value = "fixture"
+    dispatch_name = f"_dispatch_{runner}"
+    setattr(ui, dispatch_name, MethodType(getattr(app.TriageDeskApp, dispatch_name), ui))
+    original_backend = create_legacy_local_backend(
+        "ollama", "configured-model", "http://127.0.0.1:11434"
     )
-    app.TriageDeskApp._handle_task(ui, "pipeline")
+    ui.active_backend = original_backend
+    replacement = Mock()
+    calls = []
 
+    def send(adapter, request, **settings):
+        calls.append(request)
+        if settings["stream"]:
+            body = {
+                "message": {"content": "Example draft text"}, "done": True,
+                "prompt_eval_count": 9, "eval_count": 4, **raw,
+            }
+        else:
+            body = {"message": {"content": "docs_update"}}
+        response = requests.Response()
+        response.status_code = 200
+        response._content = (json.dumps(body) + "\n").encode()
+        response._content_consumed = True
+        return response
+
+    class RuntimeChangingThread(InlineThread):
+        def start(self):
+            ui.active_backend = replacement
+            super().start()
+
+    monkeypatch.setattr(app, "threading", SimpleNamespace(Thread=RuntimeChangingThread))
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    app.TriageDeskApp._handle_task(ui, runner)
+
+    assert [(r.method, r.path_url) for r in calls] == [("POST", "/api/chat")] * 2
+    assert [r.method for r in original_backend.transport.sends] == ["POST", "POST"]
+    replacement.generate.assert_not_called()
     status = ui.status_label.configure.call_args.kwargs["text"]
-    expected_status = (
-        "✓ Pipeline completed" if risk == "low" else "Local draft failed validation. Escalating to Council"
-    )
+    if runner == "local":
+        expected_status = "✓ Draft in"
+    else:
+        expected_status = (
+            "✓ Pipeline completed" if risk == "low" else "Local draft failed validation. Escalating to Council"
+        )
     assert status.startswith(expected_status)
     ui._show_result_metrics.assert_called_once()
-    assert ui._show_result_metrics.call_args.args[:4] == (metrics_model, "fake", 9, 4)
-    ui.btn_pipeline.configure.assert_called_with(state="normal")
+    assert ui._show_result_metrics.call_args.args[:4] == (metrics_model, "ollama", 9, 4)
+    getattr(ui, f"btn_{runner}").configure.assert_called_with(state="normal")
 
     ledger_text = Path(ui.ledger.ledger_path).read_text(encoding="utf-8")
     events = [json.loads(line) for line in ledger_text.splitlines()]
@@ -93,13 +157,17 @@ def test_auto_pipeline_records_draft_and_reaches_next_step(
     assert all(event["task_id"] == task_id for event in events)
     assert events[1]["payload"]["risk_level"] == risk
     assert Path(events[2]["payload"]["context_pack_path"]).is_file()
-    assert events[3]["payload"] == {"runner": "pipeline"}
+    assert events[3]["payload"]["runner"] == ("local_llm" if runner == "local" else "pipeline")
     draft = events[4]["payload"]
     assert draft["status"] == "success"
-    assert draft["backend"] == "fake"
-    assert draft["model"] == "configured-model"
+    assert draft["backend"] == "ollama"
+    if runner == "local":
+        assert draft["model"] == metrics_model
+        assert draft["requested_model"] == "configured-model"
+    else:
+        assert draft["model"] == "configured-model"
+        assert draft["validator_passed"] is (risk == "low")
     assert (draft["input_tokens"], draft["output_tokens"]) == (9, 4)
-    assert draft["validator_passed"] is (risk == "low")
     assert events[5]["payload"]["energy_kwh"] == draft["energy_kwh"] == 0.001
 
     handoffs = [call.args[1] for call in ui.after.call_args_list if call.args[0] == 1000]
