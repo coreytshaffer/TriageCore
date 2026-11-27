@@ -62,6 +62,7 @@ def probe_local_model(
         suffix = "api/tags" if ollama else "models"
         response = attempt.transport.get(f"{backend.base_url}/{suffix}", timeout=timeout)
         if response.status_code != 200:
+            response.close()
             return None, offline
         payload = response.json()
     except DestinationPolicyError as error:

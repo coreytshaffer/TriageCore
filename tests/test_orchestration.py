@@ -20,9 +20,13 @@ class DummyWorker:
         return out
 
 
-def test_unavailable_desktop_workers_leave_required_work_incomplete(monkeypatch):
+def test_unavailable_desktop_workers_leave_required_work_incomplete(monkeypatch, tmp_path):
     import triage_core.worker_registry as worker_registry
+    from triage_core.config import default_config
 
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(default_config, "get_ledger_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(default_config, "get_tasks_dir", lambda: str(tmp_path / "tasks"))
     ordinary_factory = MagicMock(side_effect=AssertionError("Unexpected default factory"))
     monkeypatch.setattr(worker_registry, "create_backend", ordinary_factory)
     desktop_factory = MagicMock(return_value=None)
@@ -44,6 +48,7 @@ def test_desktop_worker_primary_and_fallback_require_binding(
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(default_config, "get_ledger_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(default_config, "get_tasks_dir", lambda: str(tmp_path / "tasks"))
     monkeypatch.setattr(default_config, "get_worker_config", lambda _role: {
         "backend": "lmstudio", "model": "primary-fixture"
     })
@@ -89,6 +94,55 @@ def test_desktop_worker_primary_and_fallback_require_binding(
         assert calls == []
         assert worker is None
         assert result["evaluation"]["local_result_status"] == "insufficient"
+
+def test_desktop_council_requires_a_worker_whose_guard_refuses_late(monkeypatch, tmp_path):
+    from triage_core.config import default_config
+    from triage_core.ui.local_runtime import connect_local_worker
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(default_config, "get_ledger_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(default_config, "get_tasks_dir", lambda: str(tmp_path / "tasks"))
+    monkeypatch.setattr(default_config, "get_worker_config", lambda role: {
+        "backend": "ollama", "model": role
+    })
+    monkeypatch.setenv("TRIAGE_OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    sent_models = []
+
+    def send(adapter, request, **settings):
+        if request.method == "GET":
+            body = {"models": []}
+        else:
+            model = json.loads(request.body)["model"]
+            sent_models.append(model)
+            output = {"is_valid": True} if model == "review_worker" else {"repaired_code": "x = 1"}
+            body = {"message": {"content": json.dumps(output)}}
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(body).encode()
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    monkeypatch.setattr("triage_core.orchestration.ValidatorTools.run", lambda *a, **kw: [
+        ValidationResult(passed=True, validator="synthetic")
+    ])
+    pm = ProjectManager(backend_factory=connect_local_worker)
+    planner = pm.registry.get_worker("context_planner").backend
+    planner.backend.base_url = "http://127.0.0.1:11435"
+    (tmp_path / "example.py").write_text("x = 1\n", encoding="utf-8")
+
+    result = pm.dispatch_task(
+        "Synthetic work", ["example.py"], ["context_planner", "implementer", "review_worker"]
+    )
+
+    assert sent_models == ["implementer", "review_worker"]
+    assert planner.transport.refusal == "destination_binding_mismatch"
+    assert result["evaluation"]["local_result_status"] == "insufficient"
+    assert result["evaluation"]["unroutable_roles"] == ["context_planner"]
+    failed = [order for order in pm.board.orders.values() if order.assigned_role == "context_planner"]
+    assert len(failed) == 1
+    assert failed[0].status == "failed"
+
 
 def test_dispatch_task_success():
     pm = ProjectManager()

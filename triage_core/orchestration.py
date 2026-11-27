@@ -4,6 +4,7 @@ import json
 from typing import List, Dict, Any, Optional, Tuple
 from .work_orders import TaskBoard, WorkOrder
 from .worker_registry import WorkerBackendFactory, WorkerRegistry
+from .destination_policy import DestinationPolicyError
 from .project_steward import ProjectSteward
 from .config import default_config
 from .validator_tools import ValidatorTools
@@ -52,6 +53,7 @@ def _compute_file_chunks(
 class ProjectManager:
     def __init__(self, *, backend_factory: Optional[WorkerBackendFactory] = None):
         self.board = TaskBoard()
+        self._bound_workers = backend_factory is not None
         self.registry = (
             WorkerRegistry() if backend_factory is None else WorkerRegistry(backend_factory=backend_factory)
         )
@@ -246,7 +248,15 @@ class ProjectManager:
                     f" (Model: {worker.model}) ---\n"
                 )
 
-            result = worker.process(order, stream_callback=stream_callback)
+            try:
+                result = worker.process(order, stream_callback=stream_callback)
+            except DestinationPolicyError as error:
+                if not self._bound_workers:
+                    raise
+                self.board.update_status(order.work_order_id, "failed", {"error": error.code})
+                if order.assigned_role not in unroutable_roles:
+                    unroutable_roles.append(order.assigned_role)
+                continue
             self.board.update_status(order.work_order_id, "completed", result)
             completed.append(self.board.orders[order.work_order_id])
 

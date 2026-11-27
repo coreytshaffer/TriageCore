@@ -3524,8 +3524,9 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
                 )
             elif ollama:
                 model_label = self._model_label(ollama.backend)
+                inventory = self._lmstudio_runtime_label()
                 self.backend_status_label.configure(
-                    text=f"Fallback Engine: Ollama online · {model_label}",
+                    text=f"Fallback Engine: Ollama online · {model_label} · {inventory}",
                     text_color="#22c55e",
                 )
                 self._t_backend.configure(

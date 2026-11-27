@@ -2,6 +2,7 @@ import time
 import json
 from typing import Dict, Any, List, Optional, Callable
 from .backends import create_backend
+from .destination_policy import DestinationPolicyError
 from .work_orders import WorkOrder
 from .config import default_config
 
@@ -19,6 +20,7 @@ class WorkerBase:
         self.backend_type = worker_cfg.get("backend", default_backend)
         global_default_model = default_config.get_global("backend", "default_model", default_model)
         self.model = worker_cfg.get("model", global_default_model)
+        self._bound_backend = backend_factory is not None
         if backend_factory is not None:
             self.backend = backend_factory(self.backend_type, self.model)
             if self.backend is None:
@@ -101,6 +103,8 @@ class WorkerBase:
             return result_data
             
         except Exception as e:
+            if self._bound_backend and isinstance(e, DestinationPolicyError):
+                raise
             elapsed = time.time() - start_time
             return {
                 "worker_id": self.role,

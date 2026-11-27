@@ -86,6 +86,20 @@ def test_triagedesk_inventory_refuses_redirect(monkeypatch, provider, endpoint, 
     assert "endpoint_redirect_refused" in ui.backend_status_label.configure.call_args.kwargs["text"]
 
 
+def test_triagedesk_inventory_releases_unavailable_response(monkeypatch):
+    from triage_core.ui.local_runtime import probe_local_model
+
+    response = Mock(spec=requests.Response, status_code=503)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", Mock(return_value=response))
+
+    attempt, status = probe_local_model("lmstudio", "fixture", "http://127.0.0.1:1234/v1")
+
+    assert attempt is None
+    assert status["online"] is False
+    response.close.assert_called_once()
+    response.json.assert_not_called()
+
+
 @pytest.mark.parametrize("endpoint", [
     "http://example.invalid:1234/v1",
     "http://192.0.2.10:1234/v1",
@@ -147,6 +161,10 @@ def test_triagedesk_only_selects_independently_bound_providers(monkeypatch, supe
     assert backend.model == ("lm-model" if supervisor_available else "ollama-model")
     assert (ui.control_plane_backend is backend) is supervisor_available
     assert ui.worker_pool_status["models"] == ["ollama-model"]
+    if not supervisor_available:
+        assert "LM Studio refused (hostname_not_literal_loopback)" in (
+            ui.backend_status_label.configure.call_args.kwargs["text"]
+        )
 
 
 def test_triagedesk_council_supplies_the_local_worker_factory(monkeypatch):
