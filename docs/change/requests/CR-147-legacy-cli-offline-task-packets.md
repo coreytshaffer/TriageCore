@@ -2,8 +2,14 @@
 
 ## Status
 
-Implementation authorized on November 29, 2026. Candidate pending implementation
-acceptance. Daybreak reported
+Implementation authorized on November 29, 2026. On the same date, Corey Shaffer
+accepted candidate
+[`27264fbbb50c5c21c4dfaa53ce6ff744ff9c12a1`](https://github.com/coreytshaffer/TriageCore/commit/27264fbbb50c5c21c4dfaa53ce6ff744ff9c12a1)
+and authorized merging [PR #224](https://github.com/coreytshaffer/TriageCore/pull/224).
+It merged into `main` as
+[`6e26b2477e33eb7b4246c4c051e5c295677fe6d7`](https://github.com/coreytshaffer/TriageCore/commit/6e26b2477e33eb7b4246c4c051e5c295677fe6d7).
+
+Daybreak reported
 the Medium finding in scan `040c9601` on TriageCore `main` at `fd2be8d8311b5b43efbc256ab2921eb9d4cec669`.
 [Daybreak finding](https://chatgpt.com/mcp-app/connector_openai_defense_factory/open_defense_factory#/findings/raw/rf_wfr_ab747512386ff95f7df0cc6773c62b1cbb169bd49617f1cb3f45a168040c9601%3Awfo_f8c32ca1a1e1196b8ba908cd58cb55f49f6979ee210cbe9ef4d9403bebd61a4a%3Aocc_9b35dcbfde02f3cd2bd6b7a5)
 
