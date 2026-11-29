@@ -1,7 +1,8 @@
 import os
 import uuid
 import json
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Tuple, Callable
+from .council_proposal import COUNCIL_ROLES, CouncilProposal, CouncilSource, validate_replacement
 from .work_orders import TaskBoard, WorkOrder
 from .worker_registry import WorkerBackendFactory, WorkerRegistry
 from .destination_policy import DestinationPolicyError
@@ -59,6 +60,93 @@ class ProjectManager:
         )
         self.budgets = default_config.global_config.get("budgets", {})
         self.steward = ProjectSteward(budgets=self.budgets)
+
+    @staticmethod
+    def propose_replacement(
+        task_id: str,
+        prompt: str,
+        source: CouncilSource,
+        *,
+        backend_factory: WorkerBackendFactory,
+        role_status: Callable[[str, str], None],
+    ) -> CouncilProposal:
+        """Run a fixed local Council sequence over one in-memory source snapshot."""
+        budgets = default_config.global_config.get("budgets", {})
+        steward = ProjectSteward(budgets=budgets)
+        targets = [source.relative_path]
+        if steward.evaluate(prompt, targets, []).get("local_result_status") != "sufficient":
+            return CouncilProposal("Council stopped for human review.")
+
+        registry = WorkerRegistry(backend_factory=backend_factory, roles=COUNCIL_ROLES)
+        missing = []
+        for role in COUNCIL_ROLES:
+            if registry.get_worker(role) is None:
+                missing.append(role)
+                role_status(role, "failed")
+            else:
+                role_status(role, "queued")
+        if missing:
+            return CouncilProposal(f"Required Council worker unavailable: {', '.join(missing)}.")
+
+        context = [f"Task:\n{prompt}", f"Source file {source.relative_path}:\n{source.text}"]
+        requirements = (
+            "Summarize how to complete the requested change to this one file.",
+            "Return the complete proposed replacement for this one file in repaired_code.",
+            "Review the exact proposed replacement against the original file and task.",
+        )
+        completed = []
+        replacement = None
+        input_tokens = output_tokens = 0
+        for role, requirement in zip(COUNCIL_ROLES, requirements):
+            max_tokens = default_config.get_worker_config(role).get(
+                "max_tokens", budgets.get("max_tokens", 800)
+            )
+            if type(max_tokens) is not int or max_tokens < 1:
+                role_status(role, "failed")
+                return CouncilProposal(f"Invalid Council token limit: {role}.", None, input_tokens, output_tokens)
+            order = WorkOrder(
+                task_id=task_id,
+                assigned_role=role,
+                input_artifacts=list(context),
+                output_required=requirement,
+                max_tokens=max_tokens,
+                literal_artifacts=True,
+            )
+            role_status(role, "running")
+            worker = registry.workers[role]
+            try:
+                result = worker.process(order)
+            except DestinationPolicyError:
+                role_status(role, "failed")
+                return CouncilProposal(f"Required Council worker refused: {role}.", None, input_tokens, output_tokens)
+            usage = result.get("resource_usage", {})
+            input_tokens += usage.get("input_tokens_est", 0)
+            output_tokens += usage.get("output_tokens_est", 0)
+            if result.get("error"):
+                reason = f"Required Council worker failed: {role}."
+            elif role == "context_planner":
+                summary = result.get("summary")
+                reason = "" if isinstance(summary, str) and summary.strip() else "Council planning output was unusable."
+                if not reason:
+                    context.append(f"Planning summary:\n{summary[:source.max_bytes]}")
+            elif role == "implementer":
+                replacement = validate_replacement(source, result.get("repaired_code"))
+                reason = "" if replacement is not None else "Council proposed no valid complete replacement."
+                if replacement is not None:
+                    context.append(f"Exact proposed replacement:\n{replacement}")
+            else:
+                reason = "" if result.get("is_valid") is True else "Council reviewer did not endorse the proposal."
+            if reason:
+                role_status(role, "failed")
+                return CouncilProposal(reason, None, input_tokens, output_tokens)
+            role_status(role, "completed")
+            order.status = "completed"
+            order.result = result
+            completed.append(order)
+
+        if steward.evaluate(prompt, targets, completed).get("local_result_status") != "sufficient":
+            return CouncilProposal("Council stopped for human review.", None, input_tokens, output_tokens)
+        return CouncilProposal("Ready for review", replacement, input_tokens, output_tokens)
 
     def dispatch_task(
         self,

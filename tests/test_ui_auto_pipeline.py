@@ -136,7 +136,7 @@ def test_triagedesk_records_draft_and_reaches_next_step(
         expected_status = "✓ Draft in"
     else:
         expected_status = (
-            "✓ Pipeline completed" if risk == "low" else "Local draft failed validation. Escalating to Council"
+            "✓ Pipeline completed" if risk == "low" else "Local draft ready. Task risk"
         )
     assert status.startswith(expected_status)
     ui._show_result_metrics.assert_called_once()
@@ -172,12 +172,7 @@ def test_triagedesk_records_draft_and_reaches_next_step(
 
     handoffs = [call.args[1] for call in ui.after.call_args_list if call.args[0] == 1000]
     ui._dispatch_council.assert_not_called()
+    assert handoffs == []
     if risk == "medium":
-        assert len(handoffs) == 1
-        handoffs[0]()
-        ui._dispatch_council.assert_called_once()
-        next_task_id, next_prompt, next_files, danger = ui._dispatch_council.call_args.args
-        assert (next_task_id, next_prompt, next_files) == (task_id, prompt, [])
-        assert danger.risk_level == "medium"
-    else:
-        assert handoffs == []
+        assert "choose Worker Council" in status
+        assert any("Example draft text" in call.args for call in ui.after.call_args_list)

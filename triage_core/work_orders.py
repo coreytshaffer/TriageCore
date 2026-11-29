@@ -19,6 +19,7 @@ class WorkOrder:
     # Chunk tracking for large-file dispatch
     chunk_start: int = 0          # First line index (0-based, inclusive)
     chunk_end: Optional[int] = None  # Last line index (exclusive); None = end of file
+    literal_artifacts: bool = False
 
     
 class TaskBoard:

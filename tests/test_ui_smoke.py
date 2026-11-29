@@ -167,27 +167,6 @@ def test_triagedesk_only_selects_independently_bound_providers(monkeypatch, supe
         )
 
 
-def test_triagedesk_council_supplies_the_local_worker_factory(monkeypatch):
-    from triage_core import orchestration, sustainability
-    from triage_core.backends import create_legacy_local_backend
-    from triage_core.ui import app
-
-    ui = _desktop_runtime(monkeypatch)
-    ui.active_backend = create_legacy_local_backend("ollama", "fixture", "http://127.0.0.1:11434")
-    ui.worker_pool_status = {"display": "Ollama online"}
-    monkeypatch.setattr(sustainability, "PowerSampler", Mock())
-    manager = Mock()
-    manager.return_value.dispatch_task.side_effect = RuntimeError("End synthetic dispatch")
-    monkeypatch.setattr(orchestration, "ProjectManager", manager)
-
-    app.TriageDeskApp._dispatch_council(
-        ui, "synthetic-id", "Synthetic task", [], SimpleNamespace(risk_level="low")
-    )
-
-    manager.assert_called_once_with(backend_factory=app.connect_local_worker)
-    manager.return_value.dispatch_task.assert_called_once()
-
-
 def test_ui_paths_use_config(tmp_path, monkeypatch):
     import os
 

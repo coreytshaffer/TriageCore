@@ -62,7 +62,7 @@ def _absolute_path(path: str | os.PathLike[str]) -> Path:
     return absolute
 
 
-def _load_bytes(path: Path) -> bytes:
+def _load_bytes(path: Path, max_bytes: int) -> bytes:
     # The staging primitives pin each parent without following links. On
     # Windows the leaf is opened with OPEN_REPARSE_POINT and checked by handle.
     with _chain(path.parent) as parent:
@@ -74,10 +74,10 @@ def _load_bytes(path: Path) -> bytes:
             snapshot = _file_snapshot(opened)
             if expected is not None and snapshot != expected:
                 raise DraftError(_READ_ERROR)
-            if opened.st_size > MAX_DRAFT_BYTES:
+            if opened.st_size > max_bytes:
                 raise DraftError(_SIZE_ERROR)
-            raw = stream.read(MAX_DRAFT_BYTES + 1)
-            if len(raw) > MAX_DRAFT_BYTES:
+            raw = stream.read(max_bytes + 1)
+            if len(raw) > max_bytes:
                 raise DraftError(_SIZE_ERROR)
             if len(raw) != opened.st_size or _file_snapshot(os.fstat(stream.fileno())) != snapshot:
                 raise DraftError(_READ_ERROR)
@@ -90,10 +90,15 @@ def _load_bytes(path: Path) -> bytes:
             return raw
 
 
+def read_local_regular_bytes(path: str | os.PathLike[str], *, max_bytes: int) -> bytes:
+    """Read at most max_bytes from a local regular file without following links."""
+    return _load_bytes(_absolute_path(path), max_bytes)
+
+
 def read_draft(path: str | os.PathLike[str]) -> str:
     """Read a bounded, verified snapshot of a user-selected prompt-only draft."""
     try:
-        raw = _load_bytes(_absolute_path(path))
+        raw = read_local_regular_bytes(path, max_bytes=MAX_DRAFT_BYTES)
     except DraftError:
         raise
     except (OSError, ValueError):
