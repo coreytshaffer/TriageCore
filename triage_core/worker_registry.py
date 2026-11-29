@@ -2,7 +2,7 @@ import time
 import json
 from typing import Dict, Any, List, Optional, Callable
 from .backends import create_backend
-from .destination_policy import DestinationPolicyError
+from .destination_policy import DestinationPolicyError, backend_protocol_key
 from .work_orders import WorkOrder
 from .config import default_config
 
@@ -70,18 +70,32 @@ class WorkerBase:
         start_time = time.time()
         try:
             # We enforce JSON mode if supported to return structured responses
+            if order.literal_artifacts:
+                if backend_protocol_key(self.backend_type) == "ollama":
+                    options = {
+                        "format": "json",
+                        "options": {"temperature": 0.1, "num_predict": order.max_tokens},
+                    }
+                else:
+                    options = {"max_tokens": order.max_tokens}
+            else:
+                options = {
+                    "response_format": (
+                        {"type": "json_object"} if self.backend_type in ["ollama", "vllm"] else None
+                    ),
+                }
             response = self.backend.generate(
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.1,
                 timeout=order.max_seconds,
-                response_format={"type": "json_object"} if self.backend_type in ["ollama", "vllm"] else None,
-                stream_callback=stream_callback
+                stream_callback=stream_callback,
+                **options,
             )
             elapsed = time.time() - start_time
             
             import re
             text = response.text or ""
-            match = re.search(r'```(?:json)?\s*([\s\S]*?)```', text)
+            match = None if order.literal_artifacts else re.search(r'```(?:json)?\s*([\s\S]*?)```', text)
             if match:
                 text = match.group(1).strip()
             
@@ -177,6 +191,11 @@ class WorkerBase:
                 resolved.append(str(art))
         return "\n\n".join(resolved)
 
+    def _order_artifacts(self, order: WorkOrder) -> str:
+        if order.literal_artifacts:
+            return "\n\n".join(order.input_artifacts)
+        return self._resolve_artifacts(order.input_artifacts, order.chunk_start, order.chunk_end)
+
     def _build_prompt(self, order: WorkOrder) -> str:
         raise NotImplementedError("Subclasses must implement _build_prompt")
 
@@ -192,9 +211,7 @@ Analyze these input artifacts: {input_artifacts}
 Provide a JSON summary answering this output requirement: {output_required}
 Format: {{"summary": "...", "files_identified": []}}"""
         return template.format(
-            input_artifacts=self._resolve_artifacts(
-                order.input_artifacts, order.chunk_start, order.chunk_end
-            ),
+            input_artifacts=self._order_artifacts(order),
             output_required=order.output_required,
         )
 
@@ -211,9 +228,7 @@ Output requirement: {output_required}
 Draft Python pytest stubs.
 Format: {{"test_code": "...", "files_referenced": []}}"""
         return template.format(
-            input_artifacts=self._resolve_artifacts(
-                order.input_artifacts, order.chunk_start, order.chunk_end
-            ),
+            input_artifacts=self._order_artifacts(order),
             output_required=order.output_required,
         )
 
@@ -229,9 +244,7 @@ Input context: {input_artifacts}
 Critique the quality, completeness, and risks of the implementation: {output_required}
 Format: {{"is_valid": true/false, "issues_found": ["..."]}}"""
         return template.format(
-            input_artifacts=self._resolve_artifacts(
-                order.input_artifacts, order.chunk_start, order.chunk_end
-            ),
+            input_artifacts=self._order_artifacts(order),
             output_required=order.output_required,
         )
 
@@ -248,19 +261,26 @@ Task requirement: {output_required}
 Provide the fully repaired and hardened code based on the context and requirements.
 Format: {{"repaired_code": "..."}}"""
         return template.format(
-            input_artifacts=self._resolve_artifacts(
-                order.input_artifacts, order.chunk_start, order.chunk_end
-            ),
+            input_artifacts=self._order_artifacts(order),
             output_required=order.output_required,
         )
 
 class WorkerRegistry:
-    def __init__(self, *, backend_factory: Optional[WorkerBackendFactory] = None):
+    def __init__(
+        self,
+        *,
+        backend_factory: Optional[WorkerBackendFactory] = None,
+        roles: tuple[str, ...] | None = None,
+    ):
+        worker_types = {
+            "context_planner": ContextPlannerWorker,
+            "test_stubber": TestStubberWorker,
+            "review_worker": LLMReviewWorker,
+            "implementer": ImplementerWorker,
+        }
         self.workers = {
-            "context_planner": ContextPlannerWorker(backend_factory=backend_factory),
-            "test_stubber": TestStubberWorker(backend_factory=backend_factory),
-            "review_worker": LLMReviewWorker(backend_factory=backend_factory),
-            "implementer": ImplementerWorker(backend_factory=backend_factory),
+            role: worker_types[role](backend_factory=backend_factory)
+            for role in (worker_types if roles is None else roles)
         }
         if backend_factory is not None:
             self.workers = {

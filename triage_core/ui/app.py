@@ -55,9 +55,11 @@ except ImportError:
 
 import os
 import csv
+import json
 import uuid
 import threading
 import time
+from pathlib import Path
 from typing import Optional
 from datetime import datetime, timezone
 from tkinter import filedialog, messagebox, simpledialog
@@ -69,6 +71,7 @@ from ..sustainability import SustainabilityEstimator, PowerMonitor
 from ..context_budget import create_context_pack_artifact
 from .. import token_budget
 from ..triagedesk_draft import DraftError, read_draft
+from ..council_proposal import COUNCIL_ROLES, CouncilProposal, capture_council_source
 from .local_runtime import capture_local_model, connect_local_worker, probe_local_model
 
 try:
@@ -1252,7 +1255,7 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
         self.agent_indicators = {}
         self.agent_status_labels = {}
         self.agent_meta_labels = {}
-        agents = ["repo_mapper", "code_repair", "validator", "test_stubber"]
+        agents = COUNCIL_ROLES
         for agent in agents:
             row = ctk.CTkFrame(self.agent_panel, fg_color="transparent")
             row.pack(fill="x", padx=10, pady=3)
@@ -1426,7 +1429,7 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
         self.glow_council.grid(row=0, column=1, padx=(4, 4), sticky="ew")
         self.btn_council = ctk.CTkButton(
             self.glow_council,
-            text="2. Worker Council\nCross-check with agents",
+            text="2. Worker Council\nPropose an edit for review",
             height=56,
             command=lambda: self._handle_task("council"),
             fg_color="#0e4f6b",
@@ -2516,7 +2519,7 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
             text_color="gray",
         ).grid(row=1, column=0, padx=24, pady=(0, 20), sticky="w")
 
-        roles = ["repo_mapper", "code_repair", "validator", "test_stubber", "union_rep"]
+        roles = COUNCIL_ROLES
         self.rules_inputs = {}
 
         current_row = 2
@@ -2604,33 +2607,41 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
         from ..config import default_config
 
         rules_path = default_config.work_rules_path
-        lines = []
-        if os.path.exists(rules_path):
-            try:
-                with open(rules_path, "r", encoding="utf-8") as f:
-                    lines = f.readlines()
-            except Exception:
-                pass
+        try:
+            with open(rules_path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            lines = []
+        except (OSError, UnicodeError):
+            self.status_label.configure(text="Council settings could not be read.", text_color="#ef4444")
+            return
 
         new_lines = []
+        replacing_role = False
         for line in lines:
-            if line.strip().startswith("[workers."):
-                break
-            new_lines.append(line)
+            stripped = line.lstrip()
+            if stripped.startswith("["):
+                header = stripped.split("]", 1)[0].removeprefix("[").strip()
+                parent, _, role = header.partition(".")
+                replacing_role = parent.strip() == "workers" and role.strip().strip("\"'") in self.rules_inputs
+            if not replacing_role:
+                new_lines.append(line)
 
         while new_lines and not new_lines[-1].strip():
             new_lines.pop()
 
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] += "\n"
         new_lines.append("\n")
         for role, inputs in self.rules_inputs.items():
             new_lines.append(f"[workers.{role}]\n")
-            new_lines.append(f'backend = "{inputs["backend"].get()}"\n')
-            new_lines.append(f'model = "{inputs["model"].get()}"\n')
+            new_lines.append(f'backend = {json.dumps(inputs["backend"].get(), ensure_ascii=False)}\n')
+            new_lines.append(f'model = {json.dumps(inputs["model"].get(), ensure_ascii=False)}\n')
             try:
                 max_tok = int(inputs["max_tokens"].get())
             except ValueError:
                 max_tok = 800
-            new_lines.append(f"max_tokens = {max_tok}\n\n")
+            new_lines.append(f"max_tokens = {max(max_tok, 1)}\n\n")
 
         try:
             with open(rules_path, "w", encoding="utf-8") as f:
@@ -3466,16 +3477,17 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
         return info.get("display", "unknown")
 
     def _runtime_trace(self, runner_type, *, backend=None):
+        if runner_type == "council":
+            roles = " / ".join(_agent_display_name(role) for role in COUNCIL_ROLES)
+            return f"Route: UI -> Worker Council -> {roles}"
+
         if backend is None:
             backend = getattr(self, "control_plane_backend", None) or getattr(self, "active_backend", None)
         control = self._backend_label(backend)
         control_model = self._model_label(backend)
-        workers = self._worker_pool_label()
 
         if runner_type == "local":
             return f"Route: UI -> Control Plane<{control}/{control_model}> -> Local Draft"
-        if runner_type == "council":
-            return f"Route: UI -> Worker Council<{workers}> -> RepoMapper/CodeRepair/Validator"
         if runner_type == "pipeline":
             return f"Route: UI -> Pipeline -> Control Plane<{control}/{control_model}> -> Review/Handoff"
         if runner_type == "codex":
@@ -3620,6 +3632,9 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
             return
 
         task_id = str(uuid.uuid4())
+        if runner_type == "council":
+            self._dispatch_council(task_id, prompt, files, DangerDetector.analyze(prompt, files))
+            return
         self.current_loaded_task_id = task_id
         self.ledger.append_event(
             task_id,
@@ -3635,7 +3650,7 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
 
         local_model = (
             capture_local_model(self.active_backend)
-            if runner_type in {"local", "council", "pipeline"}
+            if runner_type in {"local", "pipeline"}
             else None
         )
         if local_model is None:
@@ -3678,10 +3693,7 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
             )
 
         power = PowerMonitor.get_status()
-        is_heavy = danger.risk_level in ["medium", "high"] or runner_type in [
-            "local",
-            "council",
-        ]
+        is_heavy = danger.risk_level in ["medium", "high"] or runner_type == "local"
         if (
             power["has_battery"]
             and not power["power_plugged"]
@@ -3701,9 +3713,6 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
 
         if runner_type == "local":
             self._dispatch_local(task_id, prompt, files, danger)
-
-        elif runner_type == "council":
-            self._dispatch_council(task_id, prompt, files, danger)
 
         elif runner_type == "codex":
             self._dispatch_codex(task_id, prompt, files, danger)
@@ -3855,207 +3864,136 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
 
     # -- Worker Council --
     def _dispatch_council(self, task_id, prompt, files, danger):
+        category = TaskClassifier.classify_deterministic(prompt)
+        if danger.recommended_profile == "blocked" or category == "blocked_or_high_risk":
+            self.status_label.configure(text="Council stopped for human review.", text_color="#ef4444")
+            return
+        try:
+            limit = default_config.get_global("budgets", "max_artifact_bytes", 12000)
+            source = capture_council_source(Path.cwd(), files, limit)
+        except ValueError as error:
+            self.status_label.configure(text=str(error), text_color="#ef4444")
+            return
+
         if capture_local_model(self.active_backend) is None:
             self.status_label.configure(
                 text="Error: No verified local engine active.", text_color="#ef4444"
             )
             return
+        power = PowerMonitor.get_status()
+        if power["has_battery"] and not power["power_plugged"] and power["percent"] < 20:
+            self.status_label.configure(
+                text="Council deferred. Plug in before heavy tasks.", text_color="#f97316"
+            )
+            return
 
+        self.current_loaded_task_id = task_id
+        self.ledger.append_event(task_id, "task_created", {"title": "Worker Council proposal"})
+        self.ledger.append_event(
+            task_id,
+            "task_classified",
+            {
+                "category": category,
+                "risk_level": danger.risk_level,
+                "recommended_profile": danger.recommended_profile,
+            },
+        )
         route_trace = self._runtime_trace("council")
         self.last_route_trace = route_trace
         self.ledger.append_event(
-            task_id,
-            "runner_selected",
-            {
-                "runner": "worker_council",
-                "route_trace": route_trace,
-                "worker_pool": self._worker_pool_label(),
-            },
+            task_id, "runner_selected", {"runner": "worker_council", "route_trace": route_trace}
         )
-        self.status_label.configure(
-            text=f"{route_trace}…", text_color="#38bdf8"
-        )
+        self.status_label.configure(text="Checking Council workers…", text_color="#38bdf8")
         self.btn_council.configure(state="disabled")
-        self._clear_output(f"{route_trace}\n\nWorker Council initialising…\n")
-        self._reset_agent_indicators(queued=True)
-        self._log_activity(f"Council dispatch started for task {task_id[:8]}")
+        self._clear_output(f"{route_trace}\n\nChecking worker availability…\n")
+        self._reset_agent_indicators()
 
-        def _run():
-            from ..sustainability import PowerSampler, integrate_energy_kwh
-            from ..config import default_config
+        def show_role(role, state):
+            if self.current_loaded_task_id != task_id:
+                return
+            label = _agent_display_name(role)
+            self._set_agent_state(role, state, label)
+            if state == "queued":
+                self._append_output(f"{label}: available\n")
+            elif state == "running":
+                self._append_output(f"{label}: working\n")
 
-            sampler = PowerSampler()
-            sampler.start()
-            t0 = time.time()
+        def finish(proposal, duration, metrics):
             try:
-                from ..orchestration import ProjectManager
-
-                pm = ProjectManager(backend_factory=connect_local_worker)
-                self._append_output(
-                    "  → RepoMapper, CodeRepair, Validator dispatched\n"
-                )
-
-                def _stream_cb(chunk):
-                    if "IS THINKING" in chunk and "---" in chunk:
-                        import re
-
-                        match = re.search(r"\[(.*?)\]", chunk)
-                        if match:
-                            role = match.group(1).lower()
-                            model_match = re.search(r"Model:\s*([^)]+)", chunk)
-                            model = model_match.group(1).strip() if model_match else ""
-                            detail = f"Model: {model}" if model else "Working"
-                            self.after(0, self._set_active_agent, role)
-                            self.after(0, self._set_agent_state, role, "running", detail)
-                            self._log_activity(f"Council worker running: {role}")
-                    self.after(0, self._append_output, chunk)
-
-                result = pm.dispatch_task(
-                    prompt=prompt,
-                    target_files=files,
-                    required_roles=["repo_mapper", "code_repair", "validator"],
-                    stream_callback=_stream_cb,
-                )
-                duration = time.time() - t0
-                samples = sampler.stop()
-
-                default_w = default_config.get_global(
-                    "sustainability", "default_watts", 300.0
-                )
-                energy_kwh, avg_watts, power_source = integrate_energy_kwh(
-                    samples, duration, default_w
-                )
-
-                metrics = SustainabilityEstimator.estimate(
-                    duration_seconds=duration, watts=avg_watts
-                )
-                metrics["energy_kwh"] = energy_kwh
-                metrics["power_source"] = power_source
-
-                eval_data = result.get("evaluation", {})
-                local_status = eval_data.get("local_result_status", "unknown")
-                summary = eval_data.get("handoff_summary", "")
-                packet_path = result.get("escalation_packet")
-
-                total_in = 0
-                total_out = 0
-                wasted_tokens = 0
-                agent_updates = []
-                for order_id in result.get("work_orders", []):
-                    order = pm.board.orders.get(order_id)
-                    if order and order.result:
-                        ru = order.result.get("resource_usage", {})
-                        input_tokens = ru.get("input_tokens_est", 0)
-                        output_tokens = ru.get("output_tokens_est", 0)
-                        duration_seconds = ru.get("duration_seconds", 0.0)
-                        total_in += input_tokens
-                        total_out += output_tokens
-
-                        val_run = order.result.get("validation_run") or {}
-                        failed_val = (val_run and not val_run.get("passed", True))
-                        has_error = bool(order.result.get("error")) or order.status == "failed"
-                        if failed_val or has_error:
-                            wasted_tokens += input_tokens + output_tokens
-
-                        agent_updates.append(
-                            {
-                                "role": order.assigned_role,
-                                "state": "failed" if has_error else "completed",
-                                "detail": (
-                                    f"{duration_seconds:.1f}s · "
-                                    f"{input_tokens + output_tokens} tok"
-                                ),
-                            }
-                        )
-                self.after(0, self._apply_agent_updates, agent_updates)
-
-                if local_status == "insufficient":
-                    wasted_tokens = total_in + total_out
-
+                replacement = proposal.replacement
+                message = proposal.reason
+                if replacement is not None and not source.is_current():
+                    replacement = None
+                    message = "Council proposal is stale. The source changed. Request a new proposal."
+                ready = replacement is not None
+                local_status = "sufficient" if ready else "insufficient"
                 self.ledger.append_event(
                     task_id,
                     "council_completed",
                     {
                         "local_result_status": local_status,
-                        "reason": eval_data.get("reason"),
-                        "recommended_escalation": eval_data.get("recommended_escalation"),
-                        "early_stopped": eval_data.get("early_stopped", False),
-                        "early_stop_reason": eval_data.get("early_stop_reason", ""),
-                        "firewall_triggered": eval_data.get("firewall_triggered", False),
-                        "firewall_reason": eval_data.get("firewall_reason", ""),
-                        "credit_allowance_total": eval_data.get("credit_allowance_total", 0),
-                        "credit_allowance_used": eval_data.get("credit_allowance_used", 0),
-                        "credit_allowance_remaining": eval_data.get("credit_allowance_remaining", 0),
-                        "credit_allowance_exhausted": eval_data.get("credit_allowance_exhausted", False),
-                        "escalation_packet": packet_path,
+                        "observed_status": local_status,
+                        "reason": message,
                         "duration_seconds": duration,
-                        "input_tokens": total_in,
-                        "output_tokens": total_out,
-                        "wasted_tokens": wasted_tokens,
+                        "input_tokens": proposal.input_tokens,
+                        "output_tokens": proposal.output_tokens,
                         **metrics,
                     },
                 )
-                self.review_timers[task_id] = time.time()
-                self.ledger.append_event(task_id, "energy_estimated", metrics)
-
-                self._show_result_metrics(
-                    "Council roles",
-                    "Ollama worker pool",
-                    total_in,
-                    total_out,
-                    duration,
-                    metrics["energy_kwh"],
-                    metrics["emissions_gco2e"],
-                    metrics["water_liters_estimate"],
-                    metrics["embodied_gco2e_allocated"],
-                )
-
-                out = f"\nCouncil Result: {local_status.upper()}\n\n{summary}"
-                if packet_path:
-                    out += f"\n\n📦 Escalation packet: {packet_path}"
-
-                if local_status == "sufficient" and files:
-                    repaired_code = None
-                    for order_id in result.get("work_orders", []):
-                        order = pm.board.orders.get(order_id)
-                        if order and order.assigned_role == "code_repair":
-                            order_result = order.result or {}
-                            repaired_code = order_result.get("repaired_code")
-                            break
-
-                    if repaired_code:
-                        target_file = files[0]
-                        try:
-                            with open(target_file, "w", encoding="utf-8") as f:
-                                f.write(repaired_code)
-                            out += f"\n\n✓ Seamless Operation: Successfully hardened and updated {target_file}"
-                        except Exception as e:
-                            out += f"\n\n⚠ Failed to write repaired code to {target_file}: {e}"
-
-                self._append_output(out)
-
-                color = "#22c55e" if local_status == "sufficient" else "#f97316"
-                self.status_label.configure(
-                    text=f"🏭 Council: {local_status} · {duration:.1f}s",
-                    text_color=color,
-                )
-                self._log_activity(
-                    f"Council completed task {task_id[:8]}: {local_status} in {duration:.1f}s"
-                )
-            except Exception as e:
-                sampler.stop()
-                self.status_label.configure(
-                    text=f"Council error: {e}", text_color="#ef4444"
-                )
-                self._append_output(f"\nError: {e}")
-                self._log_activity(f"Council error for task {task_id[:8]}: {e}", level="error")
+                if metrics:
+                    self.ledger.append_event(task_id, "energy_estimated", metrics)
+                if self.current_loaded_task_id == task_id:
+                    if metrics:
+                        self._show_result_metrics(
+                            "Council roles",
+                            "Guarded local workers",
+                            proposal.input_tokens,
+                            proposal.output_tokens,
+                            duration,
+                            metrics["energy_kwh"],
+                            metrics["emissions_gco2e"],
+                            metrics["water_liters_estimate"],
+                            metrics["embodied_gco2e_allocated"],
+                        )
+                    self.status_label.configure(
+                        text=message, text_color="#38bdf8" if ready else "#f97316"
+                    )
+                    self._append_output(source.review_text(replacement) if ready else f"\n{message}\n")
             finally:
                 self.btn_council.configure(state="normal")
                 self._set_active_agent(None)
                 self._update_ticker()
-                self.after(0, self._update_workflow_glow)
+                self._update_workflow_glow()
 
-        threading.Thread(target=_run, daemon=True).start()
+        def run():
+            from ..orchestration import ProjectManager
+            from ..sustainability import PowerSampler, integrate_energy_kwh
+
+            sampler = PowerSampler()
+            t0 = time.monotonic()
+            try:
+                sampler.start()
+                proposal = ProjectManager.propose_replacement(
+                    task_id,
+                    prompt,
+                    source,
+                    backend_factory=connect_local_worker,
+                    role_status=lambda role, state: self.after(0, show_role, role, state),
+                )
+            except Exception:
+                proposal = CouncilProposal("Council could not complete the proposal.")
+            duration = time.monotonic() - t0
+            try:
+                samples = sampler.stop()
+                default_w = default_config.get_global("sustainability", "default_watts", 300.0)
+                energy_kwh, avg_watts, power_source = integrate_energy_kwh(samples, duration, default_w)
+                metrics = SustainabilityEstimator.estimate(duration_seconds=duration, watts=avg_watts)
+                metrics.update(energy_kwh=energy_kwh, power_source=power_source)
+            except Exception:
+                metrics = {}
+            self.after(0, finish, proposal, duration, metrics)
+
+        threading.Thread(target=run, daemon=True).start()
 
     # -- Codex --
     def _dispatch_codex(self, task_id, prompt, files, danger):
@@ -4196,9 +4134,7 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
                 tokens_in = resp.usage.get("prompt_tokens", 0)
                 tokens_out = resp.usage.get("completion_tokens", 0)
 
-                # Need to simulate validation failure if it's complex or has risk level > low
-                # to trigger the council pipeline handoff. For this prototype, if it's
-                # medium or high risk, we fail it to test the pipeline.
+                # This prototype uses task risk as its review heuristic.
                 validator_passed = danger.risk_level == "low"
 
                 self.ledger.append_event(
@@ -4232,11 +4168,13 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
 
                 if not validator_passed:
                     self.status_label.configure(
-                        text=f"Local draft failed validation. Escalating to Council (In Progress ⏳)…",
+                        text=(
+                            f"Local draft ready. Task risk is {danger.risk_level}. "
+                            "Review the draft, then choose Worker Council if needed."
+                        ),
                         text_color="#b45309",
                     )
-                    self._log_activity(f"Pipeline escalating task {task_id[:8]} to Worker Council")
-                    self.after(1000, lambda: self._dispatch_council(task_id, prompt, files, danger))
+                    self._log_activity(f"Pipeline flagged task {task_id[:8]} for review")
                 else:
                     self.status_label.configure(
                         text=f"✓ Pipeline completed in {duration:.1f}s · Risk: {danger.risk_level}",
