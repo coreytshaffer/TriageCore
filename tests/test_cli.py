@@ -11,16 +11,120 @@ from triage_core.task_ledger import TaskLedger
 
 import json
 import os
+from pathlib import Path
+import sys
 import tempfile
+from unittest.mock import Mock
 import uuid
 
+import pytest
+import requests
+
 def test_create_packet():
-    packet = _create_packet("Fix the syntax error", ["main.py"])
-    
+    packet, category = _create_packet("Fix the syntax error", ["main.py"])
+
+    assert category == "bugfix"
     assert packet.title == "Task: Bugfix"
     assert "main.py" in packet.target_files
     assert packet.risk_level == "low"
     assert packet.recommended_permission_profile == "workspace-write"
+
+
+@pytest.mark.parametrize("command, runner", [
+    ("codex-task", "codex"),
+    ("antigravity-task", "antigravity"),
+])
+@pytest.mark.parametrize("prompt, category, risk, profile", [
+    ("Update the documentation", "docs_update", "low", "workspace-write"),
+    ("Review synthetic credentials", "refactor", "high", "blocked"),
+])
+def test_legacy_packet_commands_assess_once_without_network(
+    monkeypatch, tmp_path, capsys, command, runner, prompt, category, risk, profile
+):
+    from triage_core import backends, cli
+
+    ledger_dir = tmp_path / ".triagecore"
+    codex_dir = tmp_path / "codex"
+    tasks_dir = tmp_path / "tasks"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli.default_config, "get_ledger_dir", lambda: str(ledger_dir))
+    monkeypatch.setattr(cli.default_config, "get_codex_tasks_dir", lambda: str(codex_dir))
+    monkeypatch.setattr(cli.default_config, "get_tasks_dir", lambda: str(tasks_dir))
+    monkeypatch.setenv("TRIAGE_OLLAMA_BASE_URL", "http://fixture.invalid:11434")
+
+    model_classifier = Mock(return_value="refactor")
+    backend_factory = Mock(side_effect=AssertionError("Unexpected backend construction"))
+    send = Mock(side_effect=AssertionError("Unexpected HTTP send"))
+    classify = Mock(wraps=cli.TaskClassifier.classify_deterministic)
+    analyze_risk = cli.DangerDetector.analyze
+
+    def assess_before_writes(*args):
+        assert not any(path.exists() for path in (ledger_dir, codex_dir, tasks_dir))
+        return analyze_risk(*args)
+
+    analyze = Mock(side_effect=assess_before_writes)
+    monkeypatch.setattr(cli.TaskClassifier, "classify", model_classifier)
+    monkeypatch.setattr(cli.TaskClassifier, "classify_deterministic", classify)
+    monkeypatch.setattr(cli.DangerDetector, "analyze", analyze)
+    monkeypatch.setattr(backends, "create_backend", backend_factory)
+    monkeypatch.setattr(requests.Session, "send", send)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    argv = ["triagecore", command, "--prompt", prompt, "--files", "fixture.py"]
+    if runner == "antigravity":
+        argv.extend(["--slug", "synthetic"])
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.main()
+
+    model_classifier.assert_not_called()
+    backend_factory.assert_not_called()
+    send.assert_not_called()
+    classify.assert_called_once_with(prompt)
+    analyze.assert_called_once_with(prompt, ["fixture.py"])
+
+    entries = [
+        json.loads(line)
+        for line in (ledger_dir / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [entry["event_type"] for entry in entries] == [
+        "task_created", "task_classified", "runner_selected", "context_budgeted",
+        "handoff_generated",
+    ]
+    task_id = entries[0]["task_id"]
+    assert all(entry["task_id"] == task_id for entry in entries)
+    assert entries[0]["payload"]["description"] == prompt
+    assert entries[0]["payload"]["target_files"] == ["fixture.py"]
+    classified = entries[1]["payload"]
+    assert classified["category"] == category
+    assert classified["risk_level"] == risk
+    assert classified["recommended_profile"] == profile
+    assert entries[2]["payload"] == {"runner": runner}
+    context_path = Path(entries[3]["payload"]["context_pack_path"])
+    assert json.loads(context_path.read_text(encoding="utf-8"))["category"] == category
+
+    if runner == "codex":
+        packet_path = codex_dir / f"codex_task_{task_id[:8]}.md"
+        assert list(codex_dir.iterdir()) == [packet_path]
+    else:
+        task_dir = tasks_dir / "synthetic"
+        packet_path = task_dir / "TASK.md"
+        assert {p.name for p in task_dir.iterdir()} == {"TASK.md", "ACCEPTANCE_CRITERIA.md"}
+        criteria = (task_dir / "ACCEPTANCE_CRITERIA.md").read_text(encoding="utf-8")
+        assert "- [ ] Tests pass." in criteria
+        assert "- [ ] No security regressions." in criteria
+
+    packet = packet_path.read_text(encoding="utf-8")
+    assert packet.startswith(f"# Task: {category.replace('_', ' ').title()}\n")
+    assert f"## Summary\n{prompt}\n" in packet
+    assert "## Target Files\n- fixture.py\n" in packet
+    assert f"**Risk Level**: {risk}" in packet
+    assert f"**Permission Profile**: {profile}" in packet
+    assert all(reason in packet for reason in classified["reasons"])
+    assert Path(entries[4]["payload"]["artifact_path"]) == packet_path
+    assert f"[cli] {command} generated task={task_id[:8]}" in (
+        ledger_dir / "triagecore.log"
+    ).read_text(encoding="utf-8")
+    assert "Success: Generated" in capsys.readouterr().out
 
 
 def test_log_cli_activity_writes_desktop_visible_log():

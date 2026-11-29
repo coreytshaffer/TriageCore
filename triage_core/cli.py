@@ -375,38 +375,37 @@ def _install_desktop_shortcut():
     except Exception as e:
         print(f"Failed to create desktop shortcut: {e}")
 
-def _log_to_ledger(task_id: str, prompt: str, files: list[str], runner: str, artifact_path: str):
+def _log_to_ledger(
+    task_id: str, packet: HandoffPacket, category: str, runner: str, artifact_path: str
+):
     ledger = TaskLedger()
     ledger.append_event(task_id, "task_created", {
-        "title": f"Task: {prompt[:30]}...",
-        "description": prompt,
-        "target_files": files
+        "title": f"Task: {packet.summary[:30]}...",
+        "description": packet.summary,
+        "target_files": packet.target_files,
     })
-    
-    cat = TaskClassifier.classify(prompt)
-    danger = DangerDetector.analyze(prompt, files)
-    
+
     ledger.append_event(task_id, "task_classified", {
-        "category": cat,
-        "risk_level": danger.risk_level,
-        "recommended_profile": danger.recommended_profile,
-        "reasons": danger.reasons
+        "category": category,
+        "risk_level": packet.risk_level,
+        "recommended_profile": packet.recommended_permission_profile,
+        "reasons": packet.safety_notes,
     })
     
     ledger.append_event(task_id, "runner_selected", {"runner": runner})
     _append_context_pack_event(
         ledger=ledger,
         task_id=task_id,
-        prompt=prompt,
-        files=files,
+        prompt=packet.summary,
+        files=packet.target_files,
         runner=runner,
-        category=cat,
+        category=category,
         ledger_dir=default_config.get_ledger_dir(),
     )
     ledger.append_event(task_id, "handoff_generated", {"artifact_path": artifact_path})
 
-def _create_packet(prompt: str, files: list[str]) -> HandoffPacket:
-    category = TaskClassifier.classify(prompt)
+def _create_packet(prompt: str, files: list[str]) -> tuple[HandoffPacket, str]:
+    category = TaskClassifier.classify_deterministic(prompt)
     danger_info = DangerDetector.analyze(prompt, files)
     
     packet = HandoffPacket(
@@ -422,10 +421,10 @@ def _create_packet(prompt: str, files: list[str]) -> HandoffPacket:
         recommended_permission_profile=danger_info.recommended_profile,
         risk_level=danger_info.risk_level
     )
-    return packet
+    return packet, category
 
 def _generate_codex_task(prompt: str, files: list[str]):
-    packet = _create_packet(prompt, files)
+    packet, category = _create_packet(prompt, files)
     codex_tasks_dir = default_config.get_codex_tasks_dir()
     os.makedirs(codex_tasks_dir, exist_ok=True)
     
@@ -435,12 +434,12 @@ def _generate_codex_task(prompt: str, files: list[str]):
     with open(filename, "w", encoding="utf-8") as f:
         f.write(packet.to_markdown())
         
-    _log_to_ledger(task_id, prompt, files, "codex", filename)
+    _log_to_ledger(task_id, packet, category, "codex", filename)
     _log_cli_activity(f"codex-task generated task={task_id[:8]} path={filename}")
     print(f"Success: Generated Codex task packet at {filename}")
 
 def _generate_antigravity_task(prompt: str, files: list[str], slug: str):
-    packet = _create_packet(prompt, files)
+    packet, category = _create_packet(prompt, files)
     task_dir = os.path.join(default_config.get_tasks_dir(), slug)
     os.makedirs(task_dir, exist_ok=True)
     
@@ -455,7 +454,7 @@ def _generate_antigravity_task(prompt: str, files: list[str], slug: str):
         for ac in packet.acceptance_criteria:
             f.write(f"- [ ] {ac}\n")
             
-    _log_to_ledger(task_id, prompt, files, "antigravity", task_file)
+    _log_to_ledger(task_id, packet, category, "antigravity", task_file)
     _log_cli_activity(f"antigravity-task generated task={task_id[:8]} path={task_file}")
     print(f"Success: Generated Antigravity task bundle at {task_dir}/")
 
