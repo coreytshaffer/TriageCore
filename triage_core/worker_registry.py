@@ -1,19 +1,40 @@
 import time
 import json
 from typing import Dict, Any, List, Optional, Callable
-from .backends import create_backend, OpenAICompatibleBackend
+from .backends import create_backend
+from .destination_policy import DestinationPolicyError
 from .work_orders import WorkOrder
 from .config import default_config
 
+WorkerBackendFactory = Callable[[str, str], Any]
+
 class WorkerBase:
-    def __init__(self, role: str, default_model: str = "qwen2.5-coder:7b-triagecore", default_backend: str = "ollama"):
+    def __init__(
+        self, role: str, default_model: str = "qwen2.5-coder:7b-triagecore",
+        default_backend: str = "ollama", *,
+        backend_factory: Optional[WorkerBackendFactory] = None,
+    ):
         self.role = role
         # Try to load config from work_rules.toml
         worker_cfg = default_config.get_worker_config(role)
         self.backend_type = worker_cfg.get("backend", default_backend)
         global_default_model = default_config.get_global("backend", "default_model", default_model)
         self.model = worker_cfg.get("model", global_default_model)
-        self.backend: OpenAICompatibleBackend = create_backend(
+        self._bound_backend = backend_factory is not None
+        if backend_factory is not None:
+            self.backend = backend_factory(self.backend_type, self.model)
+            if self.backend is None:
+                fallback = (
+                    default_config.get_global("backend", "default_type", "ollama"),
+                    global_default_model,
+                )
+                if fallback != (self.backend_type, self.model):
+                    self.backend = backend_factory(*fallback)
+                    if self.backend is not None:
+                        self.backend_type, self.model = fallback
+            return
+
+        self.backend = create_backend(
             backend_type=self.backend_type, 
             model=self.model
         )
@@ -82,6 +103,8 @@ class WorkerBase:
             return result_data
             
         except Exception as e:
+            if self._bound_backend and isinstance(e, DestinationPolicyError):
+                raise
             elapsed = time.time() - start_time
             return {
                 "worker_id": self.role,
@@ -158,8 +181,8 @@ class WorkerBase:
         raise NotImplementedError("Subclasses must implement _build_prompt")
 
 class ContextPlannerWorker(WorkerBase):
-    def __init__(self):
-        super().__init__("context_planner", default_model="qwen2.5-coder:7b")
+    def __init__(self, *, backend_factory: Optional[WorkerBackendFactory] = None):
+        super().__init__("context_planner", default_model="qwen2.5-coder:7b", backend_factory=backend_factory)
         
     def _build_prompt(self, order: WorkOrder) -> str:
         template = self._load_skill_prompt(self.role)
@@ -176,8 +199,8 @@ Format: {{"summary": "...", "files_identified": []}}"""
         )
 
 class TestStubberWorker(WorkerBase):
-    def __init__(self):
-        super().__init__("test_stubber", default_model="qwen2.5-coder:7b")
+    def __init__(self, *, backend_factory: Optional[WorkerBackendFactory] = None):
+        super().__init__("test_stubber", default_model="qwen2.5-coder:7b", backend_factory=backend_factory)
 
     def _build_prompt(self, order: WorkOrder) -> str:
         template = self._load_skill_prompt(self.role)
@@ -195,8 +218,8 @@ Format: {{"test_code": "...", "files_referenced": []}}"""
         )
 
 class LLMReviewWorker(WorkerBase):
-    def __init__(self):
-        super().__init__("review_worker", default_model="qwen2.5-coder:7b")
+    def __init__(self, *, backend_factory: Optional[WorkerBackendFactory] = None):
+        super().__init__("review_worker", default_model="qwen2.5-coder:7b", backend_factory=backend_factory)
 
     def _build_prompt(self, order: WorkOrder) -> str:
         template = self._load_skill_prompt(self.role)
@@ -213,8 +236,8 @@ Format: {{"is_valid": true/false, "issues_found": ["..."]}}"""
         )
 
 class ImplementerWorker(WorkerBase):
-    def __init__(self):
-        super().__init__("implementer", default_model="qwen2.5-coder:7b")
+    def __init__(self, *, backend_factory: Optional[WorkerBackendFactory] = None):
+        super().__init__("implementer", default_model="qwen2.5-coder:7b", backend_factory=backend_factory)
 
     def _build_prompt(self, order: WorkOrder) -> str:
         template = self._load_skill_prompt(self.role)
@@ -232,13 +255,17 @@ Format: {{"repaired_code": "..."}}"""
         )
 
 class WorkerRegistry:
-    def __init__(self):
+    def __init__(self, *, backend_factory: Optional[WorkerBackendFactory] = None):
         self.workers = {
-            "context_planner": ContextPlannerWorker(),
-            "test_stubber": TestStubberWorker(),
-            "review_worker": LLMReviewWorker(),
-            "implementer": ImplementerWorker()
+            "context_planner": ContextPlannerWorker(backend_factory=backend_factory),
+            "test_stubber": TestStubberWorker(backend_factory=backend_factory),
+            "review_worker": LLMReviewWorker(backend_factory=backend_factory),
+            "implementer": ImplementerWorker(backend_factory=backend_factory),
         }
+        if backend_factory is not None:
+            self.workers = {
+                role: worker for role, worker in self.workers.items() if worker.backend is not None
+            }
 
     def get_worker(self, role: str) -> Optional[WorkerBase]:
         return self.workers.get(role)

@@ -69,6 +69,7 @@ from ..sustainability import SustainabilityEstimator, PowerMonitor
 from ..context_budget import create_context_pack_artifact
 from .. import token_budget
 from ..triagedesk_draft import DraftError, read_draft
+from .local_runtime import capture_local_model, connect_local_worker, probe_local_model
 
 try:
     from ..evaluator_result import load_evaluator_result, EvaluatorResultValidationError
@@ -3454,102 +3455,9 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
             return "auto (loaded in LM Studio)"
         return model
 
-    def _lmstudio_runtime_status(self, base_url=None, timeout=0.75):
-        import requests
-
-        from ..backends import BackendRedirectRefused, request_backend_without_redirects
-
-        base_url = (base_url or os.getenv("TRIAGE_SUPERVISOR_BASE_URL", "http://localhost:1234/v1")).rstrip("/")
-        root_url = base_url[:-3] if base_url.endswith("/v1") else base_url
-        candidates = [
-            f"{root_url}/api/v1/models",
-            f"{base_url}/models",
-        ]
-        info = {
-            "provider": "lmstudio",
-            "online": False,
-            "base_url": base_url,
-            "models": [],
-            "display": "LM Studio inventory unknown",
-        }
-
-        for url in candidates:
-            try:
-                response = request_backend_without_redirects(requests, "get", url, timeout=timeout)
-                if response.status_code != 200:
-                    continue
-                data = response.json()
-                models = []
-                raw_models = data.get("data") if isinstance(data, dict) else None
-                if raw_models is None and isinstance(data, dict):
-                    raw_models = data.get("models")
-                if raw_models is None and isinstance(data, list):
-                    raw_models = data
-                for item in raw_models or []:
-                    if isinstance(item, dict):
-                        model_id = item.get("id") or item.get("model") or item.get("name") or item.get("path")
-                        state = item.get("state") or item.get("status")
-                        if model_id:
-                            models.append(f"{model_id} ({state})" if state else str(model_id))
-                    elif item:
-                        models.append(str(item))
-                info["online"] = True
-                info["models"] = models
-                if models:
-                    shown = ", ".join(models[:2])
-                    if len(models) > 2:
-                        shown += f", +{len(models) - 2} more"
-                    info["display"] = f"LM Studio inventory: {shown}"
-                else:
-                    info["display"] = "LM Studio online, no models listed"
-                return info
-            except BackendRedirectRefused:
-                break
-            except Exception:
-                continue
-
-        return info
-
     def _lmstudio_runtime_label(self):
         info = getattr(self, "lmstudio_runtime_status", None) or {}
         return info.get("display", "LM Studio inventory unknown")
-
-    def _native_ollama_status(self, timeout=0.75):
-        import requests
-
-        from ..backends import request_backend_without_redirects
-
-        base_url = os.getenv("TRIAGE_OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
-        info = {
-            "provider": "ollama",
-            "online": False,
-            "base_url": base_url,
-            "models": [],
-            "display": "Ollama offline",
-        }
-        try:
-            response = request_backend_without_redirects(
-                requests, "get", f"{base_url}/api/tags", timeout=timeout
-            )
-            if response.status_code == 200:
-                data = response.json()
-                models = []
-                for item in data.get("models", []) or []:
-                    if isinstance(item, dict):
-                        name = item.get("name") or item.get("model")
-                        if name:
-                            models.append(name)
-                    elif item:
-                        models.append(str(item))
-                info["online"] = True
-                info["models"] = models
-                if models:
-                    info["display"] = f"Ollama online, {len(models)} model(s)"
-                else:
-                    info["display"] = "Ollama online, no models listed"
-        except Exception:
-            pass
-        return info
 
     def _worker_pool_label(self):
         info = getattr(self, "worker_pool_status", None) or {}
@@ -3557,13 +3465,11 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
             return "unknown"
         return info.get("display", "unknown")
 
-    def _runtime_trace(self, runner_type):
-        control = self._backend_label(
-            getattr(self, "control_plane_backend", None) or getattr(self, "active_backend", None)
-        )
-        control_model = self._model_label(
-            getattr(self, "control_plane_backend", None) or getattr(self, "active_backend", None)
-        )
+    def _runtime_trace(self, runner_type, *, backend=None):
+        if backend is None:
+            backend = getattr(self, "control_plane_backend", None) or getattr(self, "active_backend", None)
+        control = self._backend_label(backend)
+        control_model = self._model_label(backend)
         workers = self._worker_pool_label()
 
         if runner_type == "local":
@@ -3579,32 +3485,29 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
         return f"Route: UI -> {runner_type}"
 
     def _check_backends(self):
-        from ..backends import create_backend
-        from ..config import default_config
-
         def _check():
             model = default_config.get_backend_model()
-            supervisor_base_url = os.getenv(
-                "TRIAGE_SUPERVISOR_BASE_URL", "http://localhost:1234/v1"
+            supervisor_url = os.getenv("TRIAGE_SUPERVISOR_BASE_URL", "http://127.0.0.1:1234/v1")
+            ollama_url = os.getenv("TRIAGE_OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+            ollama_model = os.getenv("TRIAGE_OLLAMA_MODEL", model)
+            supervisor, self.lmstudio_runtime_status = probe_local_model(
+                "lmstudio", model, supervisor_url
             )
-            self.lmstudio_runtime_status = self._lmstudio_runtime_status(supervisor_base_url)
-            self.worker_pool_status = self._native_ollama_status()
+            ollama, self.worker_pool_status = probe_local_model(
+                "ollama", ollama_model, ollama_url
+            )
 
-            # Control-plane first: LM Studio is the supervisor/control surface.
-            lmstudio = create_backend(
-                "lmstudio",
-                base_url=supervisor_base_url,
-                model=model,
-            )
-            if lmstudio.ping():
-                self.control_plane_backend = lmstudio
-                self.active_backend = lmstudio
-                model_label = self._model_label(lmstudio)
+            self.control_plane_backend = supervisor.backend if supervisor else None
+            active = supervisor or ollama
+            self.active_backend = active.backend if active else None
+            if supervisor:
+                model_label = self._model_label(supervisor.backend)
                 worker_label = self._worker_pool_label()
+                inventory = self._lmstudio_runtime_label()
                 self.backend_status_label.configure(
                     text=(
                         f"Control Plane: LM Studio online · requested: {model_label} · "
-                        f"{self._lmstudio_runtime_label()}  |  Worker Pool: {worker_label}"
+                        f"{inventory}  |  Worker Pool: {worker_label}"
                     ),
                     text_color="#22c55e",
                 )
@@ -3613,27 +3516,17 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
                     text_color="#22c55e",
                 )
                 self._t_model.configure(
-                    text=f"Requested: {model_label} · {self._lmstudio_runtime_label()} · Workers: {worker_label}",
+                    text=f"Requested: {model_label} · {inventory} · Workers: {worker_label}",
                     text_color="#93c5fd",
                 )
                 self._log_activity(
-                    "Runtime map updated: "
-                    f"control=LM Studio base={supervisor_base_url} model={model_label}; "
-                    f"workers={worker_label}"
+                    f"Runtime map updated: control=LM Studio model={model_label}; workers={worker_label}"
                 )
-                return
-
-            # Fallback path: native Ollama can still serve as a single local engine.
-            ollama_model = os.getenv("TRIAGE_OLLAMA_MODEL", model)
-            ollama = create_backend("ollama", model=ollama_model)
-            # Use native status here because OllamaBackend.ping may intentionally
-            # decline the control-plane role when LM Studio is available.
-            if (getattr(self, "worker_pool_status", {}) or {}).get("online"):
-                self.control_plane_backend = None
-                self.active_backend = ollama
-                model_label = self._model_label(ollama)
+            elif ollama:
+                model_label = self._model_label(ollama.backend)
+                inventory = self._lmstudio_runtime_label()
                 self.backend_status_label.configure(
-                    text=f"Fallback Engine: Ollama online · {model_label}",
+                    text=f"Fallback Engine: Ollama online · {model_label} · {inventory}",
                     text_color="#22c55e",
                 )
                 self._t_backend.configure(
@@ -3642,16 +3535,13 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
                 )
                 self._t_model.configure(text=f"Model: {model_label}", text_color="#93c5fd")
                 self._log_activity(f"Runtime map updated: fallback=Ollama model={model_label}")
-                return
-
-            self.control_plane_backend = None
-            self.active_backend = None
-            self.backend_status_label.configure(
-                text="Runtime: Offline (Start LM Studio or Ollama)",
-                text_color="#ef4444",
-            )
-            self._t_backend.configure(text="Offline", text_color="#ef4444")
-            self._t_model.configure(text="-")
+            else:
+                self.backend_status_label.configure(
+                    text=f"Runtime: Offline · {self._lmstudio_runtime_label()} · {self._worker_pool_label()}",
+                    text_color="#ef4444",
+                )
+                self._t_backend.configure(text="Offline", text_color="#ef4444")
+                self._t_model.configure(text="-")
 
         threading.Thread(target=_check, daemon=True).start()
 
@@ -3743,7 +3633,15 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
         self._log_activity(f"Task {task_id[:8]} created for {runner_type}")
         self._refresh_compact_ledger_feed()
 
-        cat = TaskClassifier.classify(prompt, backend=self.active_backend)
+        local_model = (
+            capture_local_model(self.active_backend)
+            if runner_type in {"local", "council", "pipeline"}
+            else None
+        )
+        if local_model is None:
+            cat = TaskClassifier.classify_deterministic(prompt)
+        else:
+            cat = TaskClassifier.classify(prompt, backend=local_model)
         danger = DangerDetector.analyze(prompt, files)
         self.ledger.append_event(
             task_id,
@@ -3828,13 +3726,15 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
 
     # -- Local --
     def _dispatch_local(self, task_id, prompt, files, danger):
-        if not self.active_backend:
+        local_model = capture_local_model(self.active_backend)
+        if local_model is None:
             self.status_label.configure(
-                text="Error: No local engine active.", text_color="#ef4444"
+                text="Error: No verified local engine active.", text_color="#ef4444"
             )
             return
 
-        route_trace = self._runtime_trace("local")
+        backend = local_model.backend
+        route_trace = self._runtime_trace("local", backend=backend)
         self.last_route_trace = route_trace
         self.ledger.append_event(
             task_id,
@@ -3842,8 +3742,8 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
             {
                 "runner": "local_llm",
                 "route_trace": route_trace,
-                "control_plane": self._backend_label(self.active_backend),
-                "control_model": self._model_label(self.active_backend),
+                "control_plane": self._backend_label(backend),
+                "control_model": self._model_label(backend),
             },
         )
         self.status_label.configure(
@@ -3851,7 +3751,7 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
             text_color="#93c5fd",
         )
         self._log_activity(
-            f"Local draft started for task {task_id[:8]} via {self.active_backend.name}"
+            f"Local draft started for task {task_id[:8]} via {backend.name}"
         )
         self.btn_local.configure(state="disabled")
         self._clear_output(f"{route_trace}\n\nSending to local model…")
@@ -3878,10 +3778,10 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
                 def _stream_cb(chunk):
                     self.after(0, self._append_output, chunk)
 
-                resp = self.active_backend.generate(
+                resp = local_model.generate(
                     messages, stream_callback=_stream_cb
                 )
-                served_model = resp.raw.get("model") or self._model_label(self.active_backend)
+                served_model = resp.raw.get("model") or self._model_label(backend)
                 self.last_served_model = served_model
                 duration = time.time() - t0
                 samples = sampler.stop()
@@ -3908,13 +3808,13 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
                     {
                         "status": "success",
                         "duration_seconds": duration,
-                        "backend": self.active_backend.name,
+                        "backend": backend.name,
                         "model": served_model,
-                        "requested_model": self.active_backend.model,
+                        "requested_model": backend.model,
                         "served_model": served_model,
                         "route_trace": route_trace,
-                        "control_plane": self._backend_label(self.active_backend),
-                        "control_model": self._model_label(self.active_backend),
+                        "control_plane": self._backend_label(backend),
+                        "control_model": self._model_label(backend),
                         "input_tokens": tokens_in,
                         "output_tokens": tokens_out,
                         **metrics,
@@ -3925,7 +3825,7 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
 
                 self._show_result_metrics(
                     served_model,
-                    self.active_backend.name,
+                    backend.name,
                     tokens_in,
                     tokens_out,
                     duration,
@@ -3955,9 +3855,9 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
 
     # -- Worker Council --
     def _dispatch_council(self, task_id, prompt, files, danger):
-        if not self.active_backend:
+        if capture_local_model(self.active_backend) is None:
             self.status_label.configure(
-                text="Error: No local engine active.", text_color="#ef4444"
+                text="Error: No verified local engine active.", text_color="#ef4444"
             )
             return
 
@@ -3990,7 +3890,7 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
             try:
                 from ..orchestration import ProjectManager
 
-                pm = ProjectManager()
+                pm = ProjectManager(backend_factory=connect_local_worker)
                 self._append_output(
                     "  → RepoMapper, CodeRepair, Validator dispatched\n"
                 )
@@ -4232,19 +4132,21 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
 
     # -- Pipeline --
     def _dispatch_pipeline(self, task_id, prompt, files, danger):
-        if not self.active_backend:
+        local_model = capture_local_model(self.active_backend)
+        if local_model is None:
             self.status_label.configure(
-                text="Error: No local engine active.", text_color="#ef4444"
+                text="Error: No verified local engine active.", text_color="#ef4444"
             )
             return
 
+        backend = local_model.backend
         self.ledger.append_event(task_id, "runner_selected", {"runner": "pipeline"})
         self.status_label.configure(
-            text=f"Pipeline: Local Draft via {self.active_backend.name} (In Progress ⏳)…",
+            text=f"Pipeline: Local Draft via {backend.name} (In Progress ⏳)…",
             text_color="#b45309",
         )
         self._log_activity(
-            f"Pipeline started for task {task_id[:8]} via {self.active_backend.name}"
+            f"Pipeline started for task {task_id[:8]} via {backend.name}"
         )
         self.btn_pipeline.configure(state="disabled")
         self._clear_output("Pipeline Step 1: Sending to local model…")
@@ -4271,10 +4173,10 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
                 def _stream_cb(chunk):
                     self.after(0, self._append_output, chunk)
 
-                resp = self.active_backend.generate(
+                resp = local_model.generate(
                     messages, stream_callback=_stream_cb
                 )
-                served_model = resp.raw.get("model") or self._model_label(self.active_backend)
+                served_model = resp.raw.get("model") or self._model_label(backend)
                 duration = time.time() - t0
                 samples = sampler.stop()
 
@@ -4305,8 +4207,8 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
                     {
                         "status": "success",
                         "duration_seconds": duration,
-                        "backend": self.active_backend.name,
-                        "model": self.active_backend.model,
+                        "backend": backend.name,
+                        "model": backend.model,
                         "input_tokens": tokens_in,
                         "output_tokens": tokens_out,
                         "validator_passed": validator_passed,
@@ -4318,7 +4220,7 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
 
                 self._show_result_metrics(
                     served_model,
-                    self.active_backend.name,
+                    backend.name,
                     tokens_in,
                     tokens_out,
                     duration,

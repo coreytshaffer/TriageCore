@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -14,30 +15,177 @@ def test_ui_import_graceful_degradation():
     assert TriageDeskApp is not None
 
 
-@pytest.mark.parametrize("method, url", [
-    ("_lmstudio_runtime_status", "http://127.0.0.1:1234/api/v1/models"),
-    ("_native_ollama_status", "http://127.0.0.1:11434/api/tags"),
+@pytest.mark.parametrize("runner, online", [
+    ("codex", True), ("antigravity", True), ("preview", True), ("local", False),
 ])
-def test_triagedesk_inventory_refuses_redirect(monkeypatch, method, url):
-    from triage_core.ui.app import TriageDeskApp
+def test_triagedesk_dispatch_classifies_without_a_model_call(
+    monkeypatch, tmp_path, runner, online
+):
+    from triage_core.backends import create_legacy_local_backend
+    from triage_core.ui import app
 
-    monkeypatch.setenv("TRIAGE_SUPERVISOR_BASE_URL", "http://127.0.0.1:1234/v1")
-    monkeypatch.setenv("TRIAGE_OLLAMA_BASE_URL", "http://127.0.0.1:11434")
-    response = Mock(spec=requests.Response)
-    response.status_code = 302
-    get = Mock(return_value=response)
-    monkeypatch.setattr(requests, "get", get)
+    backend = create_legacy_local_backend("ollama", "fixture", "http://127.0.0.1:11434") if online else None
+    ui = Mock(active_backend=backend)
+    ui.prompt_box.get.return_value = "Update the readme"
+    ui.files_entry.get.return_value = ""
+    ui._context_runner_label = app.TriageDeskApp._context_runner_label
+    monkeypatch.setattr(app.default_config, "get_ledger_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(app.PowerMonitor, "get_status", lambda: {"has_battery": False})
+    model_classifier = Mock(return_value="refactor")
+    monkeypatch.setattr(app.TaskClassifier, "classify", model_classifier)
 
-    status = getattr(TriageDeskApp, method)(None)
+    app.TriageDeskApp._handle_task(ui, runner)
 
-    assert status["online"] is False
-    assert not status["models"]
-    get.assert_called_once()
-    assert get.call_args.args == (url,)
-    assert get.call_args.kwargs["allow_redirects"] is False
-    assert get.call_args.kwargs["timeout"] == 0.75
+    model_classifier.assert_not_called()
+    classified = next(
+        entry.args[2] for entry in ui.ledger.append_event.call_args_list
+        if entry.args[1] == "task_classified"
+    )
+    assert classified["category"] == "docs_update"
+
+
+def _desktop_runtime(monkeypatch):
+    from triage_core.ui import app
+
+    ui = Mock(active_backend=None)
+    ui._model_label.side_effect = lambda backend: backend.model
+    ui._lmstudio_runtime_label.side_effect = lambda: ui.lmstudio_runtime_status["display"]
+    ui._worker_pool_label.side_effect = lambda: ui.worker_pool_status["display"]
+    def inline_thread(*, target, daemon):
+        return SimpleNamespace(start=target)
+
+    monkeypatch.setattr(app, "threading", SimpleNamespace(Thread=inline_thread))
+    monkeypatch.setattr(app.default_config, "get_backend_model", lambda: "auto")
+    monkeypatch.setenv("TRIAGE_OLLAMA_MODEL", "auto")
+    return ui
+
+
+@pytest.mark.parametrize("provider, endpoint, path", [
+    ("lmstudio", "http://127.0.0.1:1234/v1", "/v1/models"),
+    ("ollama", "http://[::1]:11434", "/api/tags"),
+])
+def test_triagedesk_inventory_refuses_redirect(monkeypatch, provider, endpoint, path):
+    from triage_core.ui import app
+
+    ui = _desktop_runtime(monkeypatch)
+    monkeypatch.setenv("TRIAGE_SUPERVISOR_BASE_URL", endpoint if provider == "lmstudio" else "")
+    monkeypatch.setenv("TRIAGE_OLLAMA_BASE_URL", endpoint if provider == "ollama" else "")
+    response = Mock(spec=requests.Response, status_code=302)
+    adapter = Mock(return_value=response)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", adapter)
+
+    app.TriageDeskApp._check_backends(ui)
+
+    assert ui.active_backend is None
+    adapter.assert_called_once()
+    request = adapter.call_args.args[0]
+    assert (request.method, request.path_url) == ("GET", path)
+    assert adapter.call_args.kwargs["timeout"] == 0.75
     response.close.assert_called_once()
     response.json.assert_not_called()
+    assert "endpoint_redirect_refused" in ui.backend_status_label.configure.call_args.kwargs["text"]
+
+
+def test_triagedesk_inventory_releases_unavailable_response(monkeypatch):
+    from triage_core.ui.local_runtime import probe_local_model
+
+    response = Mock(spec=requests.Response, status_code=503)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", Mock(return_value=response))
+
+    attempt, status = probe_local_model("lmstudio", "fixture", "http://127.0.0.1:1234/v1")
+
+    assert attempt is None
+    assert status["online"] is False
+    response.close.assert_called_once()
+    response.json.assert_not_called()
+
+
+@pytest.mark.parametrize("endpoint", [
+    "http://example.invalid:1234/v1",
+    "http://192.0.2.10:1234/v1",
+    "http://localhost:1234/v1",
+    "not-a-url",
+    "",
+])
+def test_triagedesk_refused_config_never_sends_probe(monkeypatch, endpoint):
+    from triage_core.ui import app
+
+    ui = _desktop_runtime(monkeypatch)
+    monkeypatch.setenv("TRIAGE_SUPERVISOR_BASE_URL", endpoint)
+    monkeypatch.setenv("TRIAGE_OLLAMA_BASE_URL", "")
+    adapter = Mock(side_effect=AssertionError("Refused configuration reached the adapter"))
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", adapter)
+
+    app.TriageDeskApp._check_backends(ui)
+
+    adapter.assert_not_called()
+    assert ui.active_backend is None
+    assert ui.control_plane_backend is None
+    assert "LM Studio refused" in ui.lmstudio_runtime_status["display"]
+
+
+@pytest.mark.parametrize("supervisor_available", [True, False])
+def test_triagedesk_only_selects_independently_bound_providers(monkeypatch, supervisor_available):
+    from triage_core.destination_policy import GuardedTransport
+    from triage_core.ui import app
+
+    ui = _desktop_runtime(monkeypatch)
+    monkeypatch.setenv("TRIAGE_SUPERVISOR_BASE_URL", (
+        "http://[::1]:1234/v1" if supervisor_available else "http://invalid.invalid:1234/v1"
+    ))
+    monkeypatch.setenv("TRIAGE_OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:9000")
+    calls = []
+
+    def send(adapter, request, **settings):
+        calls.append(request)
+        assert settings["proxies"] == {}
+        body = {"data": [{"id": "lm-model"}], "models": [{"name": "ollama-model"}]}
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(body).encode()
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    app.TriageDeskApp._check_backends(ui)
+
+    expected = ["http://127.0.0.1:11434/api/tags"]
+    if supervisor_available:
+        expected.insert(0, "http://[::1]:1234/v1/models")
+    assert [(r.method, r.url) for r in calls] == [("GET", url) for url in expected]
+    backend = ui.active_backend
+    assert type(backend.transport) is GuardedTransport
+    assert backend.transport.owner is backend
+    assert backend.model == ("lm-model" if supervisor_available else "ollama-model")
+    assert (ui.control_plane_backend is backend) is supervisor_available
+    assert ui.worker_pool_status["models"] == ["ollama-model"]
+    if not supervisor_available:
+        assert "LM Studio refused (hostname_not_literal_loopback)" in (
+            ui.backend_status_label.configure.call_args.kwargs["text"]
+        )
+
+
+def test_triagedesk_council_supplies_the_local_worker_factory(monkeypatch):
+    from triage_core import orchestration, sustainability
+    from triage_core.backends import create_legacy_local_backend
+    from triage_core.ui import app
+
+    ui = _desktop_runtime(monkeypatch)
+    ui.active_backend = create_legacy_local_backend("ollama", "fixture", "http://127.0.0.1:11434")
+    ui.worker_pool_status = {"display": "Ollama online"}
+    monkeypatch.setattr(sustainability, "PowerSampler", Mock())
+    manager = Mock()
+    manager.return_value.dispatch_task.side_effect = RuntimeError("End synthetic dispatch")
+    monkeypatch.setattr(orchestration, "ProjectManager", manager)
+
+    app.TriageDeskApp._dispatch_council(
+        ui, "synthetic-id", "Synthetic task", [], SimpleNamespace(risk_level="low")
+    )
+
+    manager.assert_called_once_with(backend_factory=app.connect_local_worker)
+    manager.return_value.dispatch_task.assert_called_once()
 
 
 def test_ui_paths_use_config(tmp_path, monkeypatch):

@@ -6,12 +6,6 @@ from typing import Dict, Any, List, Tuple
 import requests
 from .config import default_config
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
 _nvml_lib = None
 _nvml_initialized = False
 _nvml_device = None

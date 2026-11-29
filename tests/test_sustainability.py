@@ -5,7 +5,30 @@ from triage_core.sustainability import (
     PowerSampler,
     init_nvml
 )
+import os
+from pathlib import Path
+import subprocess
+import sys
 import time
+
+
+def test_import_does_not_load_dotenv_into_the_environment(tmp_path, monkeypatch):
+    marker = "TRIAGECORE_SYNTHETIC_IMPORT_SENTINEL"
+    (tmp_path / ".env").write_text(f"{marker}=synthetic\n", encoding="utf-8")
+    monkeypatch.delenv(marker, raising=False)
+    paths = [str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH", "")]
+    run = subprocess.run(
+        [sys.executable, "-c", (
+            "import os; import triage_core.sustainability; "
+            f"assert {marker!r} not in os.environ"
+        )],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(paths)},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert run.returncode == 0, run.stderr
 
 def test_sustainability_estimator():
     # 300 watts for 10 seconds
