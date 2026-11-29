@@ -496,7 +496,11 @@ def test_windows_desktop_draft_import_smoke(tmp_path, monkeypatch):
         assert files == [str(attachment)]
         pack_path, = (ledger / "context_packs").iterdir()
         pack = json.loads(pack_path.read_text(encoding="utf-8"))
-        assert [item["label"] for item in pack["items"]] == ["task_prompt", str(attachment)]
+        assert [item["label"] for item in pack["items"]] == ["task_prompt", "target_file"]
+        serialized = json.dumps(pack, ensure_ascii=False)
+        assert attachment.name not in serialized
+        assert prompt not in serialized
+        assert "Synthetic attachment selected after review." not in serialized
         assert (ledger / "ledger.jsonl").is_file()
 
         # The placeholder's label is also valid user text.

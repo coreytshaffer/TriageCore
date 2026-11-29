@@ -51,6 +51,8 @@ def test_legacy_packet_commands_assess_once_without_network(
     monkeypatch.setattr(cli.default_config, "get_codex_tasks_dir", lambda: str(codex_dir))
     monkeypatch.setattr(cli.default_config, "get_tasks_dir", lambda: str(tasks_dir))
     monkeypatch.setenv("TRIAGE_OLLAMA_BASE_URL", "http://fixture.invalid:11434")
+    file_body = "Synthetic CLI file excerpt"
+    (tmp_path / "fixture.py").write_text(file_body, encoding="utf-8")
 
     model_classifier = Mock(return_value="refactor")
     backend_factory = Mock(side_effect=AssertionError("Unexpected backend construction"))
@@ -100,7 +102,9 @@ def test_legacy_packet_commands_assess_once_without_network(
     assert classified["recommended_profile"] == profile
     assert entries[2]["payload"] == {"runner": runner}
     context_path = Path(entries[3]["payload"]["context_pack_path"])
-    assert json.loads(context_path.read_text(encoding="utf-8"))["category"] == category
+    context = context_path.read_text(encoding="utf-8")
+    assert json.loads(context)["category"] == category
+    assert all(marker not in context for marker in (prompt, file_body, "fixture.py"))
 
     if runner == "codex":
         packet_path = codex_dir / f"codex_task_{task_id[:8]}.md"
@@ -125,6 +129,58 @@ def test_legacy_packet_commands_assess_once_without_network(
         ledger_dir / "triagecore.log"
     ).read_text(encoding="utf-8")
     assert "Success: Generated" in capsys.readouterr().out
+
+
+def test_benchmark_context_pack_is_metadata_only_before_privacy_preflight(
+    monkeypatch, tmp_path
+):
+    from triage_core import cli, client
+
+    prompt = "Synthetic benchmark request"
+    data = "Synthetic benchmark input"
+    attachment = tmp_path / "synthetic-attachment.txt"
+    body = "Synthetic benchmark file excerpt"
+    attachment.write_text(body, encoding="utf-8")
+    tasks = tmp_path / "tasks.jsonl"
+    tasks.write_text(json.dumps({
+        "task_id": "synthetic-benchmark",
+        "category": "python_repair",
+        "prompt": prompt,
+        "data": data,
+        "target_files": [str(attachment)],
+        "expected_status": "handoff_required",
+    }) + "\n", encoding="utf-8")
+    ledger_dir = tmp_path / "ledger"
+
+    def refuse_preflight(**kwargs):
+        sidecar, = (ledger_dir / "context_packs").iterdir()
+        text = sidecar.read_text(encoding="utf-8")
+        assert all(marker not in text for marker in (prompt, data, attachment.name, body))
+        assert json.loads(text)["category"] == "python_repair"
+        assert kwargs["prompt"] == prompt
+        assert kwargs["data"] == data
+        return {"status": "handoff_required", "reason": "Synthetic privacy refusal"}
+
+    preflight = Mock(side_effect=refuse_preflight)
+    monkeypatch.setattr(client, "TriageClient", Mock(return_value=Mock(run_task=preflight)))
+    monkeypatch.setattr(sys, "argv", [
+        "triagecore", "benchmark", "--tasks", str(tasks), "--ledger-dir", str(ledger_dir),
+    ])
+
+    cli.main()
+
+    preflight.assert_called_once()
+    entries = [
+        json.loads(line)
+        for line in (ledger_dir / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [entry["event_type"] for entry in entries] == [
+        "task_created", "runner_selected", "context_budgeted", "model_evaluated", "handoff_generated",
+    ]
+    context = entries[2]["payload"]
+    assert context["context_estimated_tokens"] > 0
+    assert Path(context["context_pack_path"]).is_file()
+    assert entries[4]["payload"]["reason"] == "Synthetic privacy refusal"
 
 
 def test_log_cli_activity_writes_desktop_visible_log():
