@@ -1,11 +1,23 @@
-# CR-147 — TriageDesk Worker Council proposals
+# CR-148 — TriageDesk Worker Council proposals
 
 ## Status
 
 Corey approved the proposal-only design, chose manual application and an explicit
 Council request after Auto Pipeline, and asked for implementation on November 29,
-2026. Implementation acceptance, merge, release, and closeout remain separate
-decisions.
+2026.
+
+On November 29, 2026, Corey Shaffer accepted candidate
+[`d68e8b5157560be62533f81fff4a8f8822946488`](https://github.com/coreytshaffer/TriageCore/commit/d68e8b5157560be62533f81fff4a8f8822946488)
+and authorized merging [PR #223](https://github.com/coreytshaffer/TriageCore/pull/223).
+It merged into `main` as
+[`8f352d2a94ef468dd8808fceddafb09f9911d9d8`](https://github.com/coreytshaffer/TriageCore/commit/8f352d2a94ef468dd8808fceddafb09f9911d9d8).
+Council rollout remains a separate decision.
+
+## Identifier history
+
+PR #223 used CR-147 at acceptance and merge. The canonical identifier for the
+Council work is CR-148. [Legacy CLI offline task packets](CR-147-legacy-cli-offline-task-packets.md)
+retains CR-147 because PR #224 reached `main` first.
 
 ## Scope
 
