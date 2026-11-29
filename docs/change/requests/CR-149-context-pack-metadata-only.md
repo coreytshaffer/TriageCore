@@ -60,6 +60,13 @@ A persistence-time scanner alone would still collect snippets and could
 miss arbitrary sensitive text. Removing content collection and projecting
 only metadata protects the sidecar even when it is created before preflight.
 
+Sidecar runner and category identifiers use 1–128 ASCII letters, digits, dots,
+underscores, or hyphens and begin with a letter or digit. Descriptive categories
+appear as JSON null in the sidecar and keep their original value in benchmark
+execution and evaluation. Task linkage retains printable, filename-safe task IDs
+up to 128 characters, including Unicode and spaces. Direct writer calls refuse
+invalid metadata before creating output.
+
 ## Authorized writable paths
 
 | Path | Purpose |

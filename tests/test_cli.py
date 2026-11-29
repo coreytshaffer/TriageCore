@@ -131,8 +131,12 @@ def test_legacy_packet_commands_assess_once_without_network(
     assert "Success: Generated" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("category, sidecar_category", [
+    ("python_repair", "python_repair"),
+    ("Synthetic descriptive category", None),
+])
 def test_benchmark_context_pack_is_metadata_only_before_privacy_preflight(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, category, sidecar_category
 ):
     from triage_core import cli, client
 
@@ -144,7 +148,7 @@ def test_benchmark_context_pack_is_metadata_only_before_privacy_preflight(
     tasks = tmp_path / "tasks.jsonl"
     tasks.write_text(json.dumps({
         "task_id": "synthetic-benchmark",
-        "category": "python_repair",
+        "category": category,
         "prompt": prompt,
         "data": data,
         "target_files": [str(attachment)],
@@ -156,7 +160,7 @@ def test_benchmark_context_pack_is_metadata_only_before_privacy_preflight(
         sidecar, = (ledger_dir / "context_packs").iterdir()
         text = sidecar.read_text(encoding="utf-8")
         assert all(marker not in text for marker in (prompt, data, attachment.name, body))
-        assert json.loads(text)["category"] == "python_repair"
+        assert json.loads(text)["category"] == sidecar_category
         assert kwargs["prompt"] == prompt
         assert kwargs["data"] == data
         return {"status": "handoff_required", "reason": "Synthetic privacy refusal"}
@@ -180,6 +184,7 @@ def test_benchmark_context_pack_is_metadata_only_before_privacy_preflight(
     context = entries[2]["payload"]
     assert context["context_estimated_tokens"] > 0
     assert Path(context["context_pack_path"]).is_file()
+    assert entries[3]["payload"]["benchmark_category"] == category
     assert entries[4]["payload"]["reason"] == "Synthetic privacy refusal"
 
 

@@ -266,6 +266,26 @@ def test_context_pack_checks_the_final_projection_with_the_persistent_invariant(
     assert not ledger.exists()
 
 
+def test_context_pack_keeps_filename_safe_unicode_task_linkage(tmp_path):
+    task_id = "Tâche 01 followup"
+    pack = build_context_pack(task_id, "Synthetic prompt", [], "pipeline")
+
+    path = Path(write_context_pack(pack, ledger_dir=str(tmp_path)))
+
+    assert path.name == f"context_pack_{task_id[:8]}.json"
+    assert json.loads(path.read_text(encoding="utf-8"))["task_id"] == task_id
+
+
+def test_context_pack_refuses_path_delimiters_in_task_id(tmp_path):
+    pack = build_context_pack("task/fixture", "Synthetic prompt", [], "pipeline")
+    ledger = tmp_path / "ledger"
+
+    with pytest.raises(ValueError, match="context_pack_invalid_metadata"):
+        write_context_pack(pack, ledger_dir=str(ledger))
+
+    assert not ledger.exists()
+
+
 @pytest.mark.parametrize("previous", [False, True])
 def test_failing_context_pack_publication_preserves_previous_and_cleans_staging(
     tmp_path, monkeypatch, previous

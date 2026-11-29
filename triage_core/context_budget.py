@@ -43,6 +43,7 @@ CATEGORY_BUDGETS = {
 }
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_UNSAFE_TASK_ID_CHARS = frozenset(r'\/:*?"<>|')
 _UTC_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{6})?\+00:00"
 )
@@ -101,6 +102,16 @@ def _valid_identifier(value: Any) -> bool:
     return type(value) is str and _IDENTIFIER.fullmatch(value) is not None
 
 
+def _valid_task_id(value: Any) -> bool:
+    return (
+        type(value) is str
+        and 0 < len(value) <= 128
+        and bool(value.strip())
+        and value.isprintable()
+        and _UNSAFE_TASK_ID_CHARS.isdisjoint(value)
+    )
+
+
 def _nonnegative_integer(value: Any) -> bool:
     return type(value) is int and value >= 0
 
@@ -146,7 +157,7 @@ def _context_pack_metadata(pack: ContextPack) -> Dict[str, Any]:
     budget, estimated = pack.budget_tokens, pack.estimated_tokens
     included_items, excluded_items = pack.items, pack.excluded_items
     if (
-        not _valid_identifier(task_id)
+        not _valid_task_id(task_id)
         or not _valid_identifier(runner)
         or (category is not None and not _valid_identifier(category))
         or type(created_at) is not str
@@ -213,6 +224,9 @@ def build_context_pack(
     budget_tokens: Optional[int] = None,
     exclude_facets: Optional[set[str]] = None,
 ) -> ContextPack:
+    # Descriptive benchmark labels still belong to the runner, but the sidecar
+    # only carries categories that can be represented as identifiers.
+    category = category if _valid_identifier(category) else None
     budget = budget_tokens or budget_for(runner, category)
     excluded_facets = set(DEFAULT_EXCLUDED_FACETS)
     if exclude_facets:
