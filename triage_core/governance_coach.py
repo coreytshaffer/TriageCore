@@ -23,18 +23,83 @@ def configure_parser(parser):
     practice.add_argument("--vault", required=True, help="Path to the separate local study vault")
 
 
-def _prose_lines(body):
-    """Omit fenced blocks, preserving the original text of every other line."""
+def _inline_leaves(children):
+    for child in children:
+        if child.children:
+            yield from _inline_leaves(child.children)
+        else:
+            yield child
+
+
+def _without_inline_comments(token):
+    """Keep the original Markdown unless this paragraph contains an actual comment."""
+    if "<!--" not in token.content:
+        return None
+    leaves = list(_inline_leaves(token.children or []))
+    if not any(child.type == "html_inline" and child.content.startswith("<!--") for child in leaves):
+        return None
+    return "".join(
+        "\n" if child.type in ("softbreak", "hardbreak") else child.content
+        for child in leaves if child.type != "html_inline"
+    )
+
+
+def _lesson_sections(body):
+    """Collect source lines under real, top-level lesson headings."""
     from markdown_it import MarkdownIt
 
     lines = body.split("\n")
+    tokens = MarkdownIt("commonmark").parse(body)
+    sections = {}
+    active = None
     cursor = 0
-    for token in MarkdownIt("commonmark").disable("inline").parse(body):
-        if token.type == "fence" and token.map is not None:
-            start, end = token.map
-            yield from lines[cursor:start]
-            cursor = end
-    yield from lines[cursor:]
+    for index, token in enumerate(tokens):
+        if token.map is None:
+            continue
+        start, end = token.map
+        if start < cursor:
+            continue
+        if token.type == "heading_open" and token.level == 0:
+            if active is not None:
+                active.extend(lines[cursor:start])
+            active = None
+            heading = tokens[index + 1]
+            name = _without_inline_comments(heading)
+            if name is None:
+                name = heading.content
+            name = name.strip()
+            if token.tag == "h2" and name in ("Question", "Hint"):
+                if name in sections:
+                    raise ValueError(f"Keep only one ## {name} section.")
+                active = sections[name] = []
+        elif active is not None:
+            if token.type == "fence":
+                replacement = ""
+            elif token.type == "html_block" and "<!--" in token.content:
+                replacement = re.sub(
+                    r"<!--.*?(?:-->|\Z)", "", token.content, flags=re.DOTALL
+                ).rstrip("\n")
+            elif token.type == "inline":
+                replacement = _without_inline_comments(token)
+                if replacement is None:
+                    continue
+            else:
+                continue
+            active.extend(lines[cursor:start])
+            if replacement:
+                active.append(replacement)
+        else:
+            continue
+        cursor = end
+    if active is not None:
+        active.extend(lines[cursor:])
+    return sections
+
+
+def _check_printable(text):
+    if any(not c.isprintable() and c not in "\n\t" and unicodedata.category(c) != "Zs"
+           for c in text):
+        raise ValueError("Use printable text in the study note.")
 
 
 def _lesson(raw):
@@ -43,9 +108,7 @@ def _lesson(raw):
         text = raw.decode("utf-8-sig").replace("\r\n", "\n")
     except UnicodeDecodeError:
         raise ValueError("Save the study note as UTF-8.") from None
-    if any(not c.isprintable() and c not in "\n\t" and unicodedata.category(c) != "Zs"
-           for c in text):
-        raise ValueError("Use printable text in the study note.")
+    _check_printable(text)
 
     lines = text.split("\n")
     if (len(lines) < 5 or lines[0] != "---" or lines[4] != "---"
@@ -55,21 +118,13 @@ def _lesson(raw):
     if body.split("\n", 1)[0] != "# Least privilege":
         raise ValueError("Restore the note title '# Least privilege'.")
 
-    sections = {}
-    current = None
-    for line in _prose_lines(body):
-        if re.match(r"^#{1,6}(?:\s|$)", line):
-            current = line.rstrip() if line.rstrip() in ("## Question", "## Hint") else None
-            if current is not None:
-                if current in sections:
-                    raise ValueError(f"Keep only one {current} section.")
-                sections[current] = []
-        elif current is not None:
-            sections[current].append(line)
-    question = "\n".join(sections.get("## Question", [])).strip()
-    hint = "\n".join(sections.get("## Hint", [])).strip()
+    sections = _lesson_sections(body)
+    question = "\n".join(sections.get("Question", [])).strip()
+    hint = "\n".join(sections.get("Hint", [])).strip()
     if not question or not hint:
         raise ValueError("Provide text under both '## Question' and '## Hint'.")
+    # Inline Markdown can decode character references when a comment is removed.
+    _check_printable(question + hint)
     return question, hint
 
 

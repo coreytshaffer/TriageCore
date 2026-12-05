@@ -11,7 +11,7 @@ A read-only agent assigned to suggest edits asks to write to an entire folder. T
 ## Run locally
 
 1. Create a separate unsynced directory and open it once as a vault in Obsidian to register it for note links. The CLI itself works with Obsidian closed.
-2. Copy the packaged `triage_core/coach_example/Applied Principles/Least privilege.md` into `Applied Principles/Least privilege.md` under that vault. Preserve the note identity, source lines, title, and section headings. Edit the two paragraphs to adapt the lesson. Fenced code examples are skipped, including those inside lists and blockquotes. Redirected CLI output uses UTF-8.
+2. Copy the packaged `triage_core/coach_example/Applied Principles/Least privilege.md` into `Applied Principles/Least privilege.md` under that vault. Preserve the note identity, source lines, title, and section headings. Edit the two paragraphs to adapt the lesson. Fenced code examples are skipped, including those inside lists and blockquotes. The coach ignores HTML comments and requires visible text in both sections. Redirected CLI output uses UTF-8.
 3. Run `tc coach practice capability-escalation --vault "<local vault path>"`. Form an assessment privately. Press Enter to finish, or type `h` and press Enter for the hint and references.
 
 ## Acceptance
@@ -27,3 +27,5 @@ After completing the walkthrough, Corey Shaffer explicitly accepted the CR-150 i
 The owner authorized a corrective update on PR #227 for fenced headings, redirected Unicode output, and Unicode spaces, with regression tests for each. The updated candidate returns for review. Merge still requires the owner's explicit approval.
 
 The owner authorized the nested-fence correction and tests for lists and blockquotes on PR #227. The coach uses the locally installed CommonMark parser to locate fenced blocks before displaying the lesson. The corrected implementation awaits review and separate merge approval.
+
+The owner authorized the commented-out hint correction on PR #227 and requested tests with and without a visible hint after the comment. The corrected candidate returns for review before any merge decision.

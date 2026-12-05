@@ -200,3 +200,56 @@ def test_nested_fence_skips_example_and_preserves_real_hint(
         assert QUESTION in out
         assert "Example only." not in out
         assert (HINT in out) == (choice == "h\n")
+
+
+@pytest.mark.parametrize("has_visible_hint", [False, True], ids=["archived-only", "visible-after"])
+def test_commented_out_hint_is_never_used(monkeypatch, capsys, vault, has_visible_hint):
+    note = vault / RELATIVE_NOTE
+    sample = note.read_text(encoding="utf-8")
+    question, visible_hint = sample.split("## Hint", 1)
+    archive = "<!--\n```markdown\n## Hint\nArchived wording.\n```\n-->\n\n"
+    note.write_text(question + archive + ("## Hint" + visible_hint if has_visible_hint else ""),
+                    encoding="utf-8")
+
+    for choice in ("\n", "h\n"):
+        code, out, err = practice(monkeypatch, capsys, vault, choice)
+        if has_visible_hint:
+            assert (code, err) == (0, "")
+            assert QUESTION in out and "Archived wording." not in out and "<!--" not in out
+            assert (HINT in out) == (choice == "h\n")
+            assert (REFERENCE in out) == (choice == "h\n")
+        else:
+            assert code == 2 and out == ""
+            assert "## Hint" in err
+
+
+def test_comments_hide_only_archived_text(monkeypatch, capsys, vault):
+    note = vault / RELATIVE_NOTE
+    sample = note.read_text(encoding="utf-8")
+    question = "Which <!-- archived question -->permission?"
+    hint = "<!-- archived hint -->Keep this wording.\n\nUse `<!--literal-->` as an example."
+    note.write_text(sample.replace(QUESTION, question).replace(HINT, hint), encoding="utf-8")
+
+    code, out, err = practice(monkeypatch, capsys, vault, "h\n")
+    assert (code, err) == (0, "")
+    assert "Which permission?" in out and "Keep this wording." in out
+    assert "`<!--literal-->`" in out and "archived" not in out
+
+
+def test_visible_hint_with_only_a_comment_is_empty(monkeypatch, capsys, vault):
+    note = vault / RELATIVE_NOTE
+    sample = note.read_text(encoding="utf-8")
+    note.write_text(sample.replace(HINT, "<!-- superseded wording -->"), encoding="utf-8")
+
+    code, out, err = practice(monkeypatch, capsys, vault, "h\n")
+    assert code == 2 and out == ""
+    assert "## Hint" in err
+
+
+def test_unclosed_comment_after_visible_hint_hides_the_rest(monkeypatch, capsys, vault):
+    note = vault / RELATIVE_NOTE
+    with note.open("a", encoding="utf-8") as stream:
+        stream.write("\n\n<!-- Archived wording.\n## Hint\nPrevious version.")
+    code, out, err = practice(monkeypatch, capsys, vault, "h\n")
+    assert (code, err) == (0, "")
+    assert HINT in out and "Archived wording." not in out and "Previous version." not in out
