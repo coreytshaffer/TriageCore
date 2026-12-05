@@ -1,0 +1,21 @@
+# CR-150 — Capability-escalation coaching pilot
+
+**Status** Local implementation authorized on December 5, 2026. Human walkthrough and implementation acceptance are pending.
+
+**Decision and authority** The project owner selected a CLI exercise and a separate unsynced vault, accepted the pilot design, and explicitly requested its implementation. The bounded change covers the practice command and its dispatcher registration, one packaged example, focused tests, and local verification. Merge, release, and closeout are separate decisions.
+
+## Exercise
+
+A read-only agent assigned to suggest edits asks to write to an entire folder. The learner considers the question privately and can reveal one hint. The coaching command reads a single explicitly mapped note. Its output carries no operational authority. The NIST citation is reference guidance and the editable question and hint are a personal study interpretation.
+
+## Run locally
+
+1. Create a separate unsynced directory and open it once as a vault in Obsidian to register it for note links. The CLI itself works with Obsidian closed.
+2. Copy the packaged `triage_core/coach_example/Applied Principles/Least privilege.md` into `Applied Principles/Least privilege.md` under that vault. Preserve the note identity, source lines, title, and section headings. Edit the two paragraphs to adapt the lesson.
+3. Run `tc coach practice capability-escalation --vault "<local vault path>"`. Form an assessment privately. Press Enter to finish, or type `h` and press Enter for the hint and references.
+
+## Acceptance
+
+Run the installed command on Windows with Obsidian and model services closed. Check both choices, a changed question on the next invocation, unreadable or malformed notes, and refusal of a linked note or directory. Confirm the Obsidian citation opens the intended note. The command must only read the mapped note, display text, and leave the vault and operational stores untouched.
+
+The learner identifies what read access permits before revealing the hint, describes the minimum permission for a changed assignment afterward, and records whether the distinction became clearer. Keep that personal verdict outside the CLI.

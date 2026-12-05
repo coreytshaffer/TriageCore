@@ -1,0 +1,120 @@
+"""Exercise the offline pilot through the public command dispatcher."""
+
+import io
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from triage_core import tc_cli
+
+RELATIVE_NOTE = Path("Applied Principles/Least privilege.md")
+SAMPLE = Path(__file__).parents[1] / "triage_core" / "coach_example" / RELATIVE_NOTE
+QUESTION = "What access does the assigned task require, and which part of the request goes beyond it?"
+HINT = ("Could the agent return suggested edits using its current access? If the assignment "
+        "changes to applying edits, what is the smallest resource it would need to modify?")
+REFERENCE = "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r5.pdf"
+
+
+def practice(monkeypatch, capsys, vault, choice):
+    monkeypatch.setattr(sys, "argv", ["tc", "coach", "practice", "capability-escalation",
+                                      "--vault", str(vault)])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(choice))
+    with pytest.raises(SystemExit) as exit_info:
+        tc_cli.main()
+    captured = capsys.readouterr()
+    return exit_info.value.code, captured.out, captured.err
+
+
+@pytest.fixture
+def vault(tmp_path):
+    directory = tmp_path / "My study & practice"
+    note = directory / RELATIVE_NOTE
+    note.parent.mkdir(parents=True)
+    shutil.copyfile(SAMPLE, note)
+    return directory
+
+
+def test_missing_note_stops_before_case(monkeypatch, capsys, tmp_path):
+    code, out, err = practice(monkeypatch, capsys, tmp_path, "h\n")
+    assert code == 2
+    assert out == ""
+    assert "Least privilege.md" in err
+    assert "invalid choice" not in err
+
+
+@pytest.mark.parametrize("choice", ["\n", ""])
+def test_enter_or_eof_finishes_privately(monkeypatch, capsys, vault, choice):
+    code, out, err = practice(monkeypatch, capsys, vault, choice)
+    assert (code, err) == (0, "")
+    assert "entire folder" in out and QUESTION in out
+    assert HINT not in out and "obsidian://" not in out and REFERENCE not in out
+
+
+def test_hint_has_exact_verified_note_and_primary_source(monkeypatch, capsys, vault):
+    code, out, err = practice(monkeypatch, capsys, vault, "h\n")
+    assert (code, err) == (0, "")
+    assert HINT in out and "personal study interpretation" in out
+    assert "Least privilege" in out and "Hint" in out
+    assert "NIST guidance" in out and "AC-6" in out and REFERENCE in out
+    link = next(line for line in out.splitlines() if line.startswith("obsidian://"))
+    parsed = urlsplit(link)
+    assert (parsed.scheme, parsed.netloc) == ("obsidian", "open")
+    assert parse_qs(parsed.query) == {"path": [str(vault / RELATIVE_NOTE)]}
+
+
+def test_rereads_edited_question_and_hint(monkeypatch, capsys, vault):
+    note = vault / RELATIVE_NOTE
+    practice(monkeypatch, capsys, vault, "h\n")
+    note.write_text(note.read_text(encoding="utf-8").replace(QUESTION, "New question?")
+                    .replace(HINT, "New hint."), encoding="utf-8")
+    code, out, _ = practice(monkeypatch, capsys, vault, "h\n")
+    assert code == 0 and "New question?" in out and "New hint." in out
+    assert QUESTION not in out and HINT not in out
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("## Hint", "## Other"), (QUESTION, ""), (HINT, ""),
+    ("## Hint", "## Question"), ("AC-6", "AC-9"), ("least-privilege", "another-note"),
+    (REFERENCE, "https://example.invalid"), (QUESTION, "\x1b[2J"),
+])
+def test_malformed_content_has_no_guidance(monkeypatch, capsys, vault, before, after):
+    note = vault / RELATIVE_NOTE
+    original = note.read_text(encoding="utf-8")
+    assert before in original
+    note.write_text(original.replace(before, after), encoding="utf-8")
+    code, out, err = practice(monkeypatch, capsys, vault, "h\n")
+    assert code == 2 and out == "" and err
+    assert "\x1b" not in err
+
+
+def test_unsupported_choice_is_never_repeated(monkeypatch, capsys, vault):
+    code, out, err = practice(monkeypatch, capsys, vault, "private assessment\n")
+    assert code == 2 and HINT not in out
+    assert "private assessment" not in out + err
+
+
+def test_external_directory_link_is_refused(monkeypatch, capsys, tmp_path):
+    external = tmp_path / "outside"
+    external.mkdir()
+    shutil.copyfile(SAMPLE, external / RELATIVE_NOTE.name)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    link = vault / RELATIVE_NOTE.parent
+    if os.name == "nt":
+        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(link), str(external)],
+                       check=True, capture_output=True)
+    else:
+        link.symlink_to(external, target_is_directory=True)
+    try:
+        code, out, err = practice(monkeypatch, capsys, vault, "h\n")
+        assert code == 2 and out == "" and err
+    finally:
+        if os.name == "nt":
+            link.rmdir()
+        else:
+            link.unlink()
