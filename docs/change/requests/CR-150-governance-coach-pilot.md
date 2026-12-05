@@ -1,6 +1,6 @@
 # CR-150 — Capability-escalation coaching pilot
 
-**Status** Local implementation authorized on December 5, 2026. The owner completed the learning walkthrough. Formal implementation acceptance remains open.
+**Status** Implementation accepted by Corey Shaffer on December 5, 2026. PR review is authorized. Merge requires his separate approval.
 
 **Decision and authority** The project owner selected a CLI exercise and a separate unsynced vault, accepted the pilot design, and explicitly requested its implementation. The bounded change covers the practice command and its dispatcher registration, one packaged example, focused tests, and local verification. Merge, release, and closeout are separate decisions.
 
@@ -19,3 +19,7 @@ A read-only agent assigned to suggest edits asks to write to an entire folder. T
 Run the installed command on Windows with Obsidian and model services closed. Check both choices, a changed question on the next invocation, unreadable or malformed notes, and refusal of a linked note or directory. Confirm the Obsidian citation opens the intended note. The command must only read the mapped note, display text, and leave the vault and operational stores untouched.
 
 The learner identifies what read access permits before revealing the hint, describes the minimum permission for a changed assignment afterward, and records whether the distinction became clearer. Keep that personal verdict outside the CLI.
+
+## Implementation acceptance
+
+After completing the walkthrough, Corey Shaffer explicitly accepted the CR-150 implementation at `9712dea555c274aa5e37f0a28d0801a2ba33c5b5`. The walkthrough completion was recorded at `a58cab14c21600d81131cc9205b3ad1869ad1cfa`. He authorized opening a pull request for review and directed that merge be held until he approves it.
