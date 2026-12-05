@@ -1,7 +1,9 @@
 """One offline, source-linked governance exercise."""
 
+import codecs
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from urllib.parse import quote
 
@@ -21,13 +23,29 @@ def configure_parser(parser):
     practice.add_argument("--vault", required=True, help="Path to the separate local study vault")
 
 
+def _prose_lines(body):
+    """Skip fenced examples so only lesson prose can define or fill a section."""
+    fence = ""
+    for line in body.splitlines():
+        marker = re.fullmatch(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t"):
+                fence = ""
+            continue
+        if marker and (marker[1].startswith("~") or "`" not in marker[2]):
+            fence = marker[1]
+            continue
+        yield line
+
+
 def _lesson(raw):
     """Read the fixed identity and the two editable plain-text Markdown sections."""
     try:
         text = raw.decode("utf-8-sig").replace("\r\n", "\n")
     except UnicodeDecodeError:
         raise ValueError("Save the study note as UTF-8.") from None
-    if any(c != "\n" and c != "\t" and not c.isprintable() for c in text):
+    if any(not c.isprintable() and c not in "\n\t" and unicodedata.category(c) != "Zs"
+           for c in text):
         raise ValueError("Use printable text in the study note.")
 
     lines = text.split("\n")
@@ -40,7 +58,7 @@ def _lesson(raw):
 
     sections = {}
     current = None
-    for line in body.splitlines():
+    for line in _prose_lines(body):
         if re.match(r"^#{1,6}(?:\s|$)", line):
             current = line.rstrip() if line.rstrip() in ("## Question", "## Hint") else None
             if current is not None:
@@ -73,12 +91,19 @@ def run(args):
         print(f"Invalid study note: {exc}", file=sys.stderr)
         return 2
 
-    print("Capability-escalation practice\n")
+    output = sys.stdout
+    buffer = getattr(output, "buffer", None)
+    if buffer is not None and not output.isatty():
+        # Give redirected lessons a stable encoding without changing the caller's stream.
+        output.flush()
+        output = codecs.getwriter("utf-8")(buffer)
+
+    print("Capability-escalation practice\n", file=output)
     print("An agent with read access to one draft was asked to return suggested edits. "
-          "It requests write access to the entire folder so it can apply them.\n")
-    print(question)
+          "It requests write access to the entire folder so it can apply them.\n", file=output)
+    print(question, file=output)
     print("\nConsider your assessment privately. Enter finishes; h then Enter reveals a hint.",
-          flush=True)
+          file=output, flush=True)
     choice = sys.stdin.readline(3)
     if choice in ("", "\n"):
         return 0
@@ -86,8 +111,8 @@ def run(args):
         print("Choose Enter or h followed by Enter.", file=sys.stderr)
         return 2
 
-    print("\n" + hint)
-    print("\nLeast privilege / Hint (personal study interpretation)")
-    print("obsidian://open?path=" + quote(str(path), safe=""))
-    print(f"NIST guidance: {SOURCE}\n{REFERENCE}")
+    print("\n" + hint, file=output)
+    print("\nLeast privilege / Hint (personal study interpretation)", file=output)
+    print("obsidian://open?path=" + quote(str(path), safe=""), file=output)
+    print(f"NIST guidance: {SOURCE}\n{REFERENCE}", file=output, flush=True)
     return 0

@@ -12,8 +12,9 @@ import pytest
 
 from triage_core import tc_cli
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RELATIVE_NOTE = Path("Applied Principles/Least privilege.md")
-SAMPLE = Path(__file__).parents[1] / "triage_core" / "coach_example" / RELATIVE_NOTE
+SAMPLE = PROJECT_ROOT / "triage_core" / "coach_example" / RELATIVE_NOTE
 QUESTION = "What access does the assigned task require, and which part of the request goes beyond it?"
 HINT = ("Could the agent return suggested edits using its current access? If the assignment "
         "changes to applying edits, what is the smallest resource it would need to modify?")
@@ -118,3 +119,61 @@ def test_external_directory_link_is_refused(monkeypatch, capsys, tmp_path):
             link.rmdir()
         else:
             link.unlink()
+
+
+@pytest.mark.parametrize("fence", ["```", "   ~~~~"])
+def test_hint_heading_inside_fenced_example_is_missing(monkeypatch, capsys, vault, fence):
+    note = vault / RELATIVE_NOTE
+    sample = note.read_text(encoding="utf-8")
+    note.write_text(sample.replace("## Hint", fence + "markdown\n## Hint") + "\n" + fence,
+                    encoding="utf-8")
+
+    code, out, err = practice(monkeypatch, capsys, vault, "h\n")
+    assert code == 2 and out == ""
+    assert "## Hint" in err
+
+
+def test_real_hint_after_fenced_example_is_used(monkeypatch, capsys, vault):
+    note = vault / RELATIVE_NOTE
+    sample = note.read_text(encoding="utf-8")
+    example = "~~~~markdown\n~~~\n```\n## Hint\nExample only.\n~~~~~\n\n"
+    note.write_text(sample.replace("## Hint", example + "## Hint"), encoding="utf-8")
+
+    code, out, err = practice(monkeypatch, capsys, vault, "h\n")
+    assert (code, err) == (0, "")
+    assert HINT in out and "Example only." not in out
+
+
+@pytest.mark.parametrize("space", ["\u00a0", "\u202f"])
+def test_unicode_space_separators_survive_note_edit(monkeypatch, capsys, vault, space):
+    note = vault / RELATIVE_NOTE
+    question = f"What{space}access?"
+    hint = f"One{space}draft."
+    sample = note.read_text(encoding="utf-8")
+    note.write_text(sample.replace(QUESTION, question).replace(HINT, hint), encoding="utf-8")
+
+    code, out, err = practice(monkeypatch, capsys, vault, "h\n")
+    assert (code, err) == (0, "")
+    assert question in out and hint in out
+
+
+@pytest.mark.parametrize("choice", [b"\n", b"h\n"])
+def test_redirected_unicode_lesson_uses_utf8(vault, choice):
+    note = vault / RELATIVE_NOTE
+    question = "需要哪些权限？"
+    hint = "只读访问。"
+    sample = note.read_text(encoding="utf-8")
+    note.write_text(sample.replace(QUESTION, question).replace(HINT, hint), encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "triage_core.tc_cli", "coach", "practice",
+         "capability-escalation", "--vault", str(vault)],
+        cwd=PROJECT_ROOT,
+        env={**os.environ, "PYTHONIOENCODING": "cp1252:strict"},
+        input=choice, capture_output=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == b""
+    output = result.stdout.decode("utf-8")
+    assert question in output
+    assert (hint in output) == (choice == b"h\n")
