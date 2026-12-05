@@ -1,6 +1,6 @@
 # CR-150 — Capability-escalation coaching pilot
 
-**Status** Local implementation authorized on December 5, 2026. Human walkthrough and implementation acceptance are pending.
+**Status** Local implementation authorized on December 5, 2026. The owner completed the learning walkthrough. Formal implementation acceptance remains open.
 
 **Decision and authority** The project owner selected a CLI exercise and a separate unsynced vault, accepted the pilot design, and explicitly requested its implementation. The bounded change covers the practice command and its dispatcher registration, one packaged example, focused tests, and local verification. Merge, release, and closeout are separate decisions.
 
