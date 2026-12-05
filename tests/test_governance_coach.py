@@ -177,3 +177,26 @@ def test_redirected_unicode_lesson_uses_utf8(vault, choice):
     output = result.stdout.decode("utf-8")
     assert question in output
     assert (hint in output) == (choice == b"h\n")
+
+
+@pytest.mark.parametrize(("opener", "prefix", "closer"), [
+    pytest.param("- ```text", "  ", "  ```", id="list"),
+    pytest.param("> ~~~text", "> ", "> ~~~", id="blockquote"),
+    pytest.param("10. > ```text", "    > ", "    > ```", id="ordered-list-with-quote"),
+    pytest.param("> - ~~~text", ">   ", ">   ~~~", id="quoted-list"),
+    pytest.param("> ```text", "> ", "", id="unclosed-fence-ends-with-quote"),
+])
+def test_nested_fence_skips_example_and_preserves_real_hint(
+    monkeypatch, capsys, vault, opener, prefix, closer
+):
+    note = vault / RELATIVE_NOTE
+    sample = note.read_text(encoding="utf-8")
+    example = "\n".join([opener, prefix + "## Hint", prefix + "Example only.", closer])
+    note.write_text(sample.replace("## Hint", example + "\n\n## Hint"), encoding="utf-8")
+
+    for choice in ("\n", "h\n"):
+        code, out, err = practice(monkeypatch, capsys, vault, choice)
+        assert (code, err) == (0, "")
+        assert QUESTION in out
+        assert "Example only." not in out
+        assert (HINT in out) == (choice == "h\n")

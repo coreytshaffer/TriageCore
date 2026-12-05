@@ -24,18 +24,17 @@ def configure_parser(parser):
 
 
 def _prose_lines(body):
-    """Skip fenced examples so only lesson prose can define or fill a section."""
-    fence = ""
-    for line in body.splitlines():
-        marker = re.fullmatch(r" {0,3}(`{3,}|~{3,})(.*)", line)
-        if fence:
-            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t"):
-                fence = ""
-            continue
-        if marker and (marker[1].startswith("~") or "`" not in marker[2]):
-            fence = marker[1]
-            continue
-        yield line
+    """Omit fenced blocks, preserving the original text of every other line."""
+    from markdown_it import MarkdownIt
+
+    lines = body.split("\n")
+    cursor = 0
+    for token in MarkdownIt("commonmark").disable("inline").parse(body):
+        if token.type == "fence" and token.map is not None:
+            start, end = token.map
+            yield from lines[cursor:start]
+            cursor = end
+    yield from lines[cursor:]
 
 
 def _lesson(raw):
