@@ -2,7 +2,9 @@
 
 **Status** Corey Shaffer approved the design and acceptance criteria on December 5, 2026, and authorized opening this documentation PR for review.
 
-**Implementation authority and human approval** Implementation and merge each require separate explicit approval from Corey Shaffer. Release and closeout remain open.
+**Implementation authority and human approval** After the design merged in [PR #230](https://github.com/coreytshaffer/TriageCore/pull/230), Corey Shaffer authorized implementation of the recorded design, regression tests for all five criteria, and a pull request for review. The grant covers context-pack naming and publication, ledger-backed inspector previews, and verification through the CLI and desktop paths. Implementation acceptance and merge await separate approval. Release and closeout remain open.
+
+After review of `29eee8a` on [PR #231](https://github.com/coreytshaffer/TriageCore/pull/231), Corey authorized the equivalent-path correction, regression tests, and a CI recheck. The corrected candidate returns for review under the existing merge hold.
 
 ## Problem
 

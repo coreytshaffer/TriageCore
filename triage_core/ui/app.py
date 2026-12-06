@@ -1933,7 +1933,9 @@ class TriageDeskApp(ctk.CTk if UI_AVAILABLE else object):
         for path in ctx.artifact_paths:
             ctk.CTkLabel(self.inspector_content, text=path, font=ctk.CTkFont(size=11, family="Courier")).pack(anchor="w", pady=2)
 
-        if ctx.latest_artifact_text:
+        if ctx.artifact_preview_diagnostic:
+            ctk.CTkLabel(self.inspector_content, text=ctx.artifact_preview_diagnostic).pack(anchor="w", pady=4)
+        elif ctx.latest_artifact_text:
             ctk.CTkLabel(self.inspector_content, text="Latest Artifact Preview:", font=ctk.CTkFont(weight="bold")).pack(anchor="w", pady=(10, 4))
             box = ctk.CTkTextbox(self.inspector_content, height=300, font=ctk.CTkFont(size=11, family="Courier"))
             box.pack(fill="both", expand=True, pady=4)

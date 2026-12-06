@@ -102,7 +102,10 @@ def test_legacy_packet_commands_assess_once_without_network(
     assert classified["recommended_profile"] == profile
     assert entries[2]["payload"] == {"runner": runner}
     context_path = Path(entries[3]["payload"]["context_pack_path"])
+    assert entries[3]["payload"]["artifact_path"] == entries[3]["payload"]["context_pack_path"]
+    assert context_path.name.startswith("context_pack_v2_")
     context = context_path.read_text(encoding="utf-8")
+    assert json.loads(context)["task_id"] == task_id
     assert json.loads(context)["category"] == category
     assert all(marker not in context for marker in (prompt, file_body, "fixture.py"))
 
@@ -157,7 +160,9 @@ def test_benchmark_context_pack_is_metadata_only_before_privacy_preflight(
     ledger_dir = tmp_path / "ledger"
 
     def refuse_preflight(**kwargs):
-        sidecar, = (ledger_dir / "context_packs").iterdir()
+        record = kwargs["ledger"].get_task(kwargs["task_id"])
+        sidecar = Path(record.context_pack_path)
+        assert list(sidecar.parent.iterdir()) == [sidecar]
         text = sidecar.read_text(encoding="utf-8")
         assert all(marker not in text for marker in (prompt, data, attachment.name, body))
         assert json.loads(text)["category"] == sidecar_category

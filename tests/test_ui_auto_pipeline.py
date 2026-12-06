@@ -20,6 +20,22 @@ class InlineThread:
         self.target()
 
 
+def test_inspector_shows_recorded_path_and_diagnostic_for_unreadable_pack(tmp_path, monkeypatch):
+    ledger = TaskLedger(ledger_dir=str(tmp_path))
+    # A directory cannot be opened as a sidecar on Windows or POSIX.
+    path = str(tmp_path)
+    ledger.append_event("inspect", "context_budgeted", {"context_pack_path": path})
+    ctx = ledger.get_task_context("inspect")
+    widgets = Mock()
+    monkeypatch.setattr(app, "ctk", widgets, raising=False)
+    monkeypatch.setattr(app, "_SectionLabel", Mock(), raising=False)
+    app.TriageDeskApp._render_inspector_artifacts(Mock(), ctx)
+
+    labels = [call.kwargs["text"] for call in widgets.CTkLabel.call_args_list]
+    assert labels == [path, "Context pack unavailable."]
+    widgets.CTkTextbox.assert_not_called()
+
+
 @pytest.mark.parametrize("runner", ["local", "pipeline"])
 def test_triagedesk_draft_refuses_a_backend_without_a_guard(monkeypatch, runner):
     monkeypatch.setattr(app, "threading", SimpleNamespace(Thread=InlineThread))
@@ -162,7 +178,12 @@ def test_triagedesk_records_draft_and_reaches_next_step(
     task_id = events[0]["task_id"]
     assert all(event["task_id"] == task_id for event in events)
     assert events[1]["payload"]["risk_level"] == risk
-    context = Path(events[2]["payload"]["context_pack_path"]).read_text(encoding="utf-8")
+    payload = events[2]["payload"]
+    assert payload["artifact_path"] == payload["context_pack_path"]
+    context_path = Path(payload["context_pack_path"])
+    assert context_path.name.startswith("context_pack_v2_")
+    context = context_path.read_text(encoding="utf-8")
+    assert json.loads(context)["task_id"] == task_id
     assert all(marker not in context for marker in (prompt, attachment.name, attachment_body))
     assert [item["label"] for item in json.loads(context)["items"]] == ["task_prompt", "target_file"]
     assert events[3]["payload"]["runner"] == ("local_llm" if runner == "local" else "pipeline")

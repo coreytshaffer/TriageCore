@@ -15,6 +15,7 @@ from triage_core.agent_identity import (
     UnknownAgentError,
     UnsupportedKeyAlgorithmError,
 )
+from triage_core.evaluation_json import EvaluationJSONDecodeError, decode_evaluation_json
 from triage_core.privacy_invariants import assert_persistent_privacy_safe
 
 if TYPE_CHECKING:
@@ -168,6 +169,73 @@ class TaskContext:
     latest_artifact_text: Optional[str] = None
     telemetry_summary: Dict[str, Any] = field(default_factory=dict)
     review_summary: Dict[str, Any] = field(default_factory=dict)
+    artifact_preview_diagnostic: Optional[str] = None
+
+
+def _resolved_artifact_path(path: str) -> str:
+    # Non-strict resolution also matches alternate spellings of a missing pack.
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return path
+
+
+def _is_context_pack_reference(path: str, recorded_paths: set[str], fd: Optional[int] = None) -> bool:
+    if path in recorded_paths:
+        return True
+    if not recorded_paths:
+        return False
+    resolved = _resolved_artifact_path(path)
+    if any(_resolved_artifact_path(recorded) == resolved for recorded in recorded_paths):
+        return True
+
+    # Hard links have different names. Use the open handle's identity when available.
+    try:
+        selected = os.fstat(fd) if fd is not None else os.stat(path)
+    except FileNotFoundError:
+        if os.name == "nt" and fd is None:
+            from triage_core.windows_path_case import matches_missing_name
+
+            return matches_missing_name(resolved, (_resolved_artifact_path(p) for p in recorded_paths))
+        return False
+    except (OSError, ValueError):
+        return False
+    for recorded in recorded_paths:
+        try:
+            if os.path.samestat(selected, os.stat(recorded)):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _read_artifact_preview(
+    path: str, task_id: str, pack_paths: set[str]
+) -> tuple[Optional[str], Optional[str]]:
+    try:
+        handle = open(path, encoding="utf-8")
+    except (OSError, ValueError):
+        if _is_context_pack_reference(path, pack_paths):
+            return None, "Context pack unavailable."
+        if not os.path.exists(path):
+            return None, None
+        raise
+    with handle:
+        if not _is_context_pack_reference(path, pack_paths, handle.fileno()):
+            return handle.read(), None
+        try:
+            text = handle.read()
+        except UnicodeDecodeError:
+            return None, "Context pack is not valid UTF-8."
+        except OSError:
+            return None, "Context pack unavailable."
+    try:
+        pack = decode_evaluation_json(text)
+    except EvaluationJSONDecodeError:
+        return None, "Context pack contains invalid JSON."
+    if not isinstance(pack, dict) or pack.get("task_id") != task_id:
+        return None, "Context pack task ID is missing or does not match the ledger."
+    return text, None
 
 
 @dataclass
@@ -407,11 +475,20 @@ class TaskLedger:
         
         artifact_paths = list(record.artifact_paths)
         latest_text = None
+        preview_diagnostic = None
         if artifact_paths:
-            latest_path = artifact_paths[-1]
-            if os.path.exists(latest_path):
-                with open(latest_path, "r", encoding="utf-8") as f:
-                    latest_text = f.read()
+            pack_paths = set()
+            for event in events:
+                if event.get("event_type") != "context_budgeted":
+                    continue
+                payload = event.get("payload", {})
+                for key in ("context_pack_path", "artifact_path"):
+                    recorded = payload.get(key)
+                    if isinstance(recorded, str) and recorded:
+                        pack_paths.add(recorded)
+            latest_text, preview_diagnostic = _read_artifact_preview(
+                artifact_paths[-1], task_id, pack_paths
+            )
 
         total_tok = record.total_tokens or ((record.estimated_input_tokens or 0) + (record.estimated_output_tokens or 0))
         telemetry_summary = {
@@ -450,6 +527,7 @@ class TaskLedger:
             events=events,
             artifact_paths=artifact_paths,
             latest_artifact_text=latest_text,
+            artifact_preview_diagnostic=preview_diagnostic,
             telemetry_summary=telemetry_summary,
             review_summary=review_summary
         )
@@ -590,7 +668,7 @@ class TaskLedger:
             if record.supervisor_artifact_path:
                 record.artifact_paths.append(record.supervisor_artifact_path)
         elif etype == "context_budgeted":
-            record.context_pack_path = payload.get("context_pack_path", "")
+            record.context_pack_path = payload.get("context_pack_path", payload.get("artifact_path", ""))
             record.context_strategy = payload.get("context_strategy", "")
             record.context_estimated_tokens = payload.get("context_estimated_tokens", 0)
             record.context_budget_tokens = payload.get("context_budget_tokens", 0)

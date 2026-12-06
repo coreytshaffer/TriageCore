@@ -1,8 +1,11 @@
+import json
 import os
+import subprocess
 import uuid
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 import pytest
 
 from triage_core.agent_identity import (
@@ -17,6 +20,8 @@ from triage_core.task_ledger import (
     verify_route_decision_event_signature,
     verify_validation_result_event_signature,
 )
+from triage_core.context_budget import create_context_pack_artifact
+from triage_core.evaluation_json import decode_evaluation_json
 
 def test_ledger_append_and_read():
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -306,6 +311,235 @@ def test_context_budget_event_reduces_to_task_record():
         assert record.context_pack_path in record.artifact_paths
         assert ctx is not None
         assert ctx.telemetry_summary["context_estimated_tokens"] == 120
+
+
+@pytest.mark.parametrize("legacy_field", ["context_pack_path", "artifact_path"])
+def test_context_pack_upgrade_preserves_recorded_paths_and_bytes(tmp_path, legacy_field):
+    task_id = "archived-task"
+    ledger = TaskLedger(ledger_dir=str(tmp_path))
+    legacy = tmp_path / "context_packs" / "context_pack_archived.json"
+    legacy.parent.mkdir(exist_ok=True)
+    legacy_bytes = b'{"task_id": "archived-task", "estimated_tokens": 17}\n'
+    legacy.write_bytes(legacy_bytes)
+    ledger.append_event(task_id, "context_budgeted", {legacy_field: str(legacy)})
+    original_events = Path(ledger.ledger_path).read_bytes()
+    assert ledger.get_task_context(task_id).latest_artifact_text == legacy_bytes.decode("utf-8")
+
+    new_paths = []
+    for prompt in ("first", "an updated request"):
+        pack, path, event = create_context_pack_artifact(task_id, prompt, [], "pipeline", str(tmp_path))
+        ledger.append_event(task_id, "context_budgeted", event)
+        assert event["context_pack_path"] == event["artifact_path"] == path
+        new_paths.append(path)
+        assert json.loads(ledger.get_task_context(task_id).latest_artifact_text) == pack.to_dict()
+    assert new_paths[0] == new_paths[1]
+    assert Path(new_paths[0]) != legacy
+    assert ledger.get_task_context(task_id).artifact_paths == [str(legacy), *new_paths]
+    assert Path(ledger.ledger_path).read_bytes().startswith(original_events)
+    assert legacy.read_bytes() == legacy_bytes
+
+
+@pytest.mark.parametrize(("contents", "reason"), [
+    (None, "unavailable"),
+    (b'\xff', "UTF-8"),
+    (b'{"private_marker":', "JSON"),
+    (b'{"note": "private_marker"}', "task ID"),
+    (b'{"task_id": "another", "note": "private_marker"}', "task ID"),
+    (b'["private_marker"]', "task ID"),
+    (b'{"task_id": "another", "task_id": "reviewed", "note": "private_marker"}', "JSON"),
+])
+def test_context_preview_suppresses_unverified_content(tmp_path, contents, reason):
+    ledger = TaskLedger(ledger_dir=str(tmp_path))
+    path = tmp_path / "recorded.json"
+    if contents is not None:
+        path.write_bytes(contents)
+    ledger.append_event("reviewed", "context_budgeted", {"context_pack_path": str(path)})
+    ctx = ledger.get_task_context("reviewed")
+    assert ctx.artifact_paths == [str(path)]
+    assert ctx.latest_artifact_text is None
+    assert reason in ctx.artifact_preview_diagnostic
+    assert "private_marker" not in ctx.artifact_preview_diagnostic
+
+
+def test_preview_uses_recorded_event_and_reads_verified_text_once(tmp_path, monkeypatch):
+    ledger = TaskLedger(ledger_dir=str(tmp_path))
+    task_id = "reviewed"
+    pack = tmp_path / "custom-name.json"
+    pack.write_text('{ "task_id": "reviewed" }', encoding="utf-8")
+    ledger.append_event(task_id, "context_budgeted", {"context_pack_path": str(pack)})
+    original_open = open
+    reads = []
+
+    def count_reads(file, *args, **kwargs):
+        if Path(file) == pack:
+            reads.append(file)
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", count_reads)
+    assert ledger.get_task_context(task_id).latest_artifact_text == '{ "task_id": "reviewed" }'
+    assert len(reads) == 1
+
+    report = tmp_path / "context_pack_report.json"
+    report.write_text("ordinary report", encoding="utf-8")
+    ledger.append_event(task_id, "handoff_generated", {"artifact_path": str(report)})
+    ctx = ledger.get_task_context(task_id)
+    assert ctx.latest_artifact_text == "ordinary report"
+    assert ctx.artifact_preview_diagnostic is None
+
+
+@pytest.mark.parametrize("owner", ["selected", "different"])
+@pytest.mark.parametrize("spelling", ["absolute", "dot-segments", "hardlink", "symlink", "case"])
+def test_supervisor_preview_of_equivalent_pack_path(tmp_path, monkeypatch, owner, spelling):
+    monkeypatch.chdir(tmp_path)
+    ledger = TaskLedger(ledger_dir=str(tmp_path))
+    recorded = "pack.json"
+    pack = tmp_path / recorded
+    content = json.dumps({"task_id": owner, "note": "private fixture"})
+    pack.write_text(content, encoding="utf-8")
+    if spelling == "absolute":
+        latest = str(pack)
+    elif spelling == "dot-segments":
+        (tmp_path / "folder").mkdir()
+        latest = os.path.join("folder", "..", recorded)
+    elif spelling == "case":
+        latest = recorded.upper()
+        if not os.path.exists(latest):
+            pytest.skip("Case-sensitive filesystem")
+    else:
+        latest = "alias.json"
+        try:
+            if spelling == "symlink":
+                os.symlink(recorded, latest)
+            else:
+                os.link(recorded, latest)
+        except OSError as exc:
+            pytest.skip(f"{spelling} unavailable: {exc}")
+
+    ledger.append_event("selected", "context_budgeted", {"context_pack_path": recorded})
+    ledger.append_event("selected", "supervisor_reviewed", {"supervisor_artifact_path": latest})
+    ledger_bytes = Path(ledger.ledger_path).read_bytes()
+    original_open = open
+    artifact_reads = []
+
+    def track_open(file, *args, **kwargs):
+        stream = original_open(file, *args, **kwargs)
+        if os.path.samefile(file, pack):
+            stream.read = Mock(wraps=stream.read)
+            artifact_reads.append((file, stream.read))
+        return stream
+
+    with patch("builtins.open", side_effect=track_open), patch(
+        "triage_core.task_ledger.decode_evaluation_json", wraps=decode_evaluation_json
+    ) as decode:
+        ctx = ledger.get_task_context("selected")
+    (opened_path, read), = artifact_reads
+    assert opened_path == latest
+    read.assert_called_once_with()
+    decode.assert_called_once_with(content)
+    assert ctx.artifact_paths == [recorded, latest]
+    assert Path(ledger.ledger_path).read_bytes() == ledger_bytes
+    if owner == "selected":
+        assert ctx.latest_artifact_text == content
+        assert ctx.artifact_preview_diagnostic is None
+    else:
+        assert ctx.latest_artifact_text is None
+        assert "task ID" in ctx.artifact_preview_diagnostic
+        assert "private fixture" not in ctx.artifact_preview_diagnostic
+
+
+def test_missing_equivalent_pack_path_keeps_its_diagnostic(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    ledger = TaskLedger(ledger_dir=str(tmp_path))
+    latest = str(tmp_path / "missing.json")
+    ledger.append_event("selected", "context_budgeted", {"artifact_path": "missing.json"})
+    ledger.append_event("selected", "supervisor_reviewed", {"supervisor_artifact_path": latest})
+    ctx = ledger.get_task_context("selected")
+    assert ctx.artifact_paths == ["missing.json", latest]
+    assert ctx.latest_artifact_text is None
+    assert ctx.artifact_preview_diagnostic == "Context pack unavailable."
+
+
+@pytest.mark.parametrize("directory_mode", [
+    "default",
+    "different-parent",
+    pytest.param("sensitive", marks=pytest.mark.skipif(os.name != "nt", reason="Windows directory flag")),
+])
+def test_missing_pack_with_case_variant(tmp_path, directory_mode):
+    directory = tmp_path / "packs"
+    directory.mkdir()
+    if directory_mode == "sensitive":
+        result = subprocess.run(
+            ["fsutil.exe", "file", "setCaseSensitiveInfo", str(directory), "enable"],
+            capture_output=True,
+        )
+        if result.returncode:
+            pytest.skip("Windows cannot enable case sensitivity in this temporary directory")
+
+    latest_parent = directory
+    if directory_mode == "different-parent":
+        latest_parent = tmp_path / "reports"
+        latest_parent.mkdir()
+
+    recorded = directory / "receipt.json"
+    latest = latest_parent / "RECEIPT.JSON"
+    recorded.write_text('{"task_id":"selected"}', encoding="utf-8")
+    was_same_file = latest.exists() and latest.samefile(recorded)
+    if directory_mode != "default":
+        assert not was_same_file
+    if os.name != "nt" and was_same_file:
+        pytest.skip("Windows-specific case-insensitive lookup")
+
+    ledger = TaskLedger(ledger_dir=str(tmp_path))
+    ledger.append_event("selected", "context_budgeted", {"context_pack_path": str(recorded)})
+    ledger.append_event("selected", "supervisor_reviewed", {"supervisor_artifact_path": str(latest)})
+    ledger_bytes = Path(ledger.ledger_path).read_bytes()
+    recorded.unlink()
+
+    ctx = ledger.get_task_context("selected")
+    assert ctx.artifact_paths == [str(recorded), str(latest)]
+    assert Path(ledger.ledger_path).read_bytes() == ledger_bytes
+    assert ctx.latest_artifact_text is None
+    assert ctx.artifact_preview_diagnostic == ("Context pack unavailable." if was_same_file else None)
+
+
+def test_unreadable_hard_link_to_pack_keeps_its_diagnostic(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    ledger = TaskLedger(ledger_dir=str(tmp_path))
+    Path("pack.json").write_text('{"task_id": "selected"}', encoding="utf-8")
+    try:
+        os.link("pack.json", "review.json")
+    except OSError as exc:
+        pytest.skip(f"hard link unavailable: {exc}")
+    ledger.append_event("selected", "context_budgeted", {"context_pack_path": "pack.json"})
+    ledger.append_event("selected", "supervisor_reviewed", {"supervisor_artifact_path": "review.json"})
+    original_open = open
+
+    def deny_content_read(file, *args, **kwargs):
+        if os.path.samefile(file, "pack.json"):
+            raise PermissionError("private fixture")
+        return original_open(file, *args, **kwargs)
+
+    with patch("builtins.open", side_effect=deny_content_read):
+        ctx = ledger.get_task_context("selected")
+    assert ctx.artifact_paths == ["pack.json", "review.json"]
+    assert ctx.latest_artifact_text is None
+    assert ctx.artifact_preview_diagnostic == "Context pack unavailable."
+
+
+def test_unrelated_artifact_with_same_basename_keeps_ordinary_preview(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    ledger = TaskLedger(ledger_dir=str(tmp_path))
+    recorded = "pack.json"
+    Path(recorded).write_text('{"task_id": "selected"}', encoding="utf-8")
+    (tmp_path / "reports").mkdir()
+    report = tmp_path / "reports" / recorded
+    report.write_text("ordinary report", encoding="utf-8")
+    ledger.append_event("selected", "context_budgeted", {"context_pack_path": recorded})
+    ledger.append_event("selected", "supervisor_reviewed", {"supervisor_artifact_path": str(report)})
+    ctx = ledger.get_task_context("selected")
+    assert ctx.artifact_paths == [recorded, str(report)]
+    assert ctx.latest_artifact_text == "ordinary report"
+    assert ctx.artifact_preview_diagnostic is None
 
 
 def test_ledger_tracks_wasted_tokens():

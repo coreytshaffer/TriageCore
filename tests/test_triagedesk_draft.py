@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -491,10 +492,11 @@ def test_windows_desktop_draft_import_smoke(tmp_path, monkeypatch):
         desk.files_entry.insert(0, str(attachment))
         desk.btn_local.invoke()
         runner.assert_called_once()
-        _, received_prompt, files, _ = runner.call_args.args
+        task_id, received_prompt, files, _ = runner.call_args.args
         assert received_prompt == prompt
         assert files == [str(attachment)]
-        pack_path, = (ledger / "context_packs").iterdir()
+        pack_path = Path(desk.ledger.get_task(task_id).context_pack_path)
+        assert list(pack_path.parent.iterdir()) == [pack_path]
         pack = json.loads(pack_path.read_text(encoding="utf-8"))
         assert [item["label"] for item in pack["items"]] == ["task_prompt", "target_file"]
         serialized = json.dumps(pack, ensure_ascii=False)

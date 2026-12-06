@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import os
@@ -269,14 +270,29 @@ def build_context_pack(
     )
 
 
+def _context_pack_path(ledger_dir: str, task_id: str) -> str:
+    digest = hashlib.sha256(task_id.encode("utf-8")).hexdigest()
+    path = os.path.join(ledger_dir, "context_packs", f"context_pack_v2_{digest}.json")
+    if os.name == "nt":
+        absolute = os.path.abspath(path)
+        # The digest may push an otherwise usable ledger past the 260-WCHAR limit.
+        if len(absolute.encode("utf-16-le", "surrogatepass")) // 2 >= 260:
+            if absolute.startswith(("\\\\?\\", "\\\\.\\")):
+                return absolute
+            if absolute.startswith("\\\\"):
+                return "\\\\?\\UNC\\" + absolute[2:]
+            return "\\\\?\\" + absolute
+    return path
+
+
 def write_context_pack(pack: ContextPack, ledger_dir: str = ".triagecore") -> str:
     payload = _context_pack_metadata(pack)
     assert_persistent_privacy_safe(payload, artifact_name="context pack metadata")
     serialized = json.dumps(payload, indent=2) + "\n"
-    output_dir = os.path.join(ledger_dir, "context_packs")
-    path = os.path.join(output_dir, f"context_pack_{payload['task_id'][:8]}.json")
     temporary_path = None
     try:
+        path = _context_pack_path(ledger_dir, payload["task_id"])
+        output_dir = os.path.dirname(path)
         os.makedirs(output_dir, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=output_dir,
