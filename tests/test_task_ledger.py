@@ -1,7 +1,9 @@
+import json
 import os
 import uuid
 import tempfile
 from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import patch
 import pytest
 
@@ -17,6 +19,7 @@ from triage_core.task_ledger import (
     verify_route_decision_event_signature,
     verify_validation_result_event_signature,
 )
+from triage_core.context_budget import create_context_pack_artifact
 
 def test_ledger_append_and_read():
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -306,6 +309,80 @@ def test_context_budget_event_reduces_to_task_record():
         assert record.context_pack_path in record.artifact_paths
         assert ctx is not None
         assert ctx.telemetry_summary["context_estimated_tokens"] == 120
+
+
+@pytest.mark.parametrize("legacy_field", ["context_pack_path", "artifact_path"])
+def test_context_pack_upgrade_preserves_recorded_paths_and_bytes(tmp_path, legacy_field):
+    task_id = "archived-task"
+    ledger = TaskLedger(ledger_dir=str(tmp_path))
+    legacy = tmp_path / "context_packs" / "context_pack_archived.json"
+    legacy.parent.mkdir(exist_ok=True)
+    legacy_bytes = b'{"task_id": "archived-task", "estimated_tokens": 17}\n'
+    legacy.write_bytes(legacy_bytes)
+    ledger.append_event(task_id, "context_budgeted", {legacy_field: str(legacy)})
+    original_events = Path(ledger.ledger_path).read_bytes()
+    assert ledger.get_task_context(task_id).latest_artifact_text == legacy_bytes.decode("utf-8")
+
+    new_paths = []
+    for prompt in ("first", "an updated request"):
+        pack, path, event = create_context_pack_artifact(task_id, prompt, [], "pipeline", str(tmp_path))
+        ledger.append_event(task_id, "context_budgeted", event)
+        assert event["context_pack_path"] == event["artifact_path"] == path
+        new_paths.append(path)
+        assert json.loads(ledger.get_task_context(task_id).latest_artifact_text) == pack.to_dict()
+    assert new_paths[0] == new_paths[1]
+    assert Path(new_paths[0]) != legacy
+    assert ledger.get_task_context(task_id).artifact_paths == [str(legacy), *new_paths]
+    assert Path(ledger.ledger_path).read_bytes().startswith(original_events)
+    assert legacy.read_bytes() == legacy_bytes
+
+
+@pytest.mark.parametrize(("contents", "reason"), [
+    (None, "unavailable"),
+    (b'\xff', "UTF-8"),
+    (b'{"private_marker":', "JSON"),
+    (b'{"note": "private_marker"}', "task ID"),
+    (b'{"task_id": "another", "note": "private_marker"}', "task ID"),
+    (b'["private_marker"]', "task ID"),
+    (b'{"task_id": "another", "task_id": "reviewed", "note": "private_marker"}', "JSON"),
+])
+def test_context_preview_suppresses_unverified_content(tmp_path, contents, reason):
+    ledger = TaskLedger(ledger_dir=str(tmp_path))
+    path = tmp_path / "recorded.json"
+    if contents is not None:
+        path.write_bytes(contents)
+    ledger.append_event("reviewed", "context_budgeted", {"context_pack_path": str(path)})
+    ctx = ledger.get_task_context("reviewed")
+    assert ctx.artifact_paths == [str(path)]
+    assert ctx.latest_artifact_text is None
+    assert reason in ctx.artifact_preview_diagnostic
+    assert "private_marker" not in ctx.artifact_preview_diagnostic
+
+
+def test_preview_uses_recorded_event_and_reads_verified_text_once(tmp_path, monkeypatch):
+    ledger = TaskLedger(ledger_dir=str(tmp_path))
+    task_id = "reviewed"
+    pack = tmp_path / "custom-name.json"
+    pack.write_text('{ "task_id": "reviewed" }', encoding="utf-8")
+    ledger.append_event(task_id, "context_budgeted", {"context_pack_path": str(pack)})
+    original_open = open
+    reads = []
+
+    def count_reads(file, *args, **kwargs):
+        if Path(file) == pack:
+            reads.append(file)
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", count_reads)
+    assert ledger.get_task_context(task_id).latest_artifact_text == '{ "task_id": "reviewed" }'
+    assert len(reads) == 1
+
+    report = tmp_path / "context_pack_report.json"
+    report.write_text("ordinary report", encoding="utf-8")
+    ledger.append_event(task_id, "handoff_generated", {"artifact_path": str(report)})
+    ctx = ledger.get_task_context(task_id)
+    assert ctx.latest_artifact_text == "ordinary report"
+    assert ctx.artifact_preview_diagnostic is None
 
 
 def test_ledger_tracks_wasted_tokens():

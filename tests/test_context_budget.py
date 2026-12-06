@@ -1,7 +1,11 @@
 import builtins
+import hashlib
 import io
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event
 
 import pytest
 
@@ -272,7 +276,9 @@ def test_context_pack_keeps_filename_safe_unicode_task_linkage(tmp_path):
 
     path = Path(write_context_pack(pack, ledger_dir=str(tmp_path)))
 
-    assert path.name == f"context_pack_{task_id[:8]}.json"
+    digest = hashlib.sha256(task_id.encode("utf-8")).hexdigest()
+    assert path.name == f"context_pack_v2_{digest}.json"
+    assert path.parent.samefile(tmp_path / "context_packs")
     assert json.loads(path.read_text(encoding="utf-8"))["task_id"] == task_id
 
 
@@ -286,17 +292,27 @@ def test_context_pack_refuses_path_delimiters_in_task_id(tmp_path):
     assert not ledger.exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length filenames")
+def test_long_windows_ledger_reference_can_be_reopened(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    ledger_dir = Path("nested-ledger-" + "x" * 85) / ("project-" + "y" * 78)
+    pack, path, event = create_context_pack_artifact("portable", "test", [], "pipeline", str(ledger_dir))
+    assert len(os.path.abspath(path).encode("utf-16-le")) // 2 >= 260
+    assert event["artifact_path"] == event["context_pack_path"] == path
+    assert json.loads(Path(path).read_text(encoding="utf-8")) == pack.to_dict()
+
+
 @pytest.mark.parametrize("previous", [False, True])
 def test_failing_context_pack_publication_preserves_previous_and_cleans_staging(
     tmp_path, monkeypatch, previous
 ):
     pack = build_context_pack("task-write", "Synthetic request", [], "pipeline")
-    output_dir = tmp_path / "context_packs"
-    target = output_dir / "context_pack_task-wri.json"
-    previous_bytes = b'{"legacy_fixture": true}\n'
-    if previous:
-        output_dir.mkdir()
-        target.write_bytes(previous_bytes)
+    initial = build_context_pack(pack.task_id, "Previous pack", [], "pipeline")
+    target = Path(write_context_pack(initial, ledger_dir=str(tmp_path)))
+    output_dir = target.parent
+    previous_bytes = target.read_bytes()
+    if not previous:
+        target.unlink()
     marker = "synthetic internal write diagnostic"
 
     def refuse_replace(temporary, destination):
@@ -321,4 +337,56 @@ def test_context_pack_replaces_previous_sidecar_for_the_same_task(tmp_path):
     path = Path(write_context_pack(first, ledger_dir=str(tmp_path)))
     assert Path(write_context_pack(second, ledger_dir=str(tmp_path))) == path
     assert json.loads(path.read_text(encoding="utf-8"))["estimated_tokens"] == second.estimated_tokens
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("concurrent", [False, True], ids=["sequential", "concurrent"])
+def test_distinct_tasks_keep_their_own_packs(tmp_path, concurrent):
+    ids = ["specimen A", "specimen a", "specimen A ", "specimen é", "specimen e\u0301"]
+    packs = [
+        build_context_pack(task_id, "data" * n, [], "pipeline")
+        for n, task_id in enumerate(ids, start=1)
+    ]
+    start = Barrier(len(packs))
+
+    def publish(pack):
+        if concurrent:
+            start.wait(timeout=10)
+        return Path(write_context_pack(pack, ledger_dir=str(tmp_path)))
+
+    if concurrent:
+        with ThreadPoolExecutor(max_workers=len(packs)) as pool:
+            paths = list(pool.map(publish, packs))
+    else:
+        paths = [publish(pack) for pack in packs]
+
+    assert len({p.name.casefold() for p in paths}) == len(ids)
+    for pack, path in zip(packs, paths):
+        digest = hashlib.sha256(pack.task_id.encode("utf-8")).hexdigest()
+        assert path.name == f"context_pack_v2_{digest}.json"
+        assert json.loads(path.read_text(encoding="utf-8")) == pack.to_dict()
+
+
+def test_reader_sees_complete_packs_across_atomic_replacement(tmp_path, monkeypatch):
+    first = build_context_pack("repeat", "first", [], "pipeline")
+    second = build_context_pack("repeat", "longer replacement", [], "pipeline")
+    path = Path(write_context_pack(first, ledger_dir=str(tmp_path)))
+    staged, publish = Event(), Event()
+    replace = context_budget.os.replace
+
+    def pause_before_replace(source, destination):
+        staged.set()
+        assert publish.wait(timeout=10)
+        replace(source, destination)
+
+    monkeypatch.setattr(context_budget.os, "replace", pause_before_replace)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(write_context_pack, second, str(tmp_path))
+        try:
+            assert staged.wait(timeout=10)
+            assert json.loads(path.read_text(encoding="utf-8")) == first.to_dict()
+        finally:
+            publish.set()
+        assert Path(pending.result(timeout=10)) == path
+    assert json.loads(path.read_text(encoding="utf-8")) == second.to_dict()
     assert list(path.parent.iterdir()) == [path]
