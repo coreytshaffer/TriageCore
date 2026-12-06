@@ -2,8 +2,9 @@
 
 ## Status
 
-Implementation authorized on November 26, 2026. Candidate pending
-implementation acceptance.
+Corey Shaffer accepted the implementation on November 29, 2026. GitHub merged
+[PR #222](https://github.com/coreytshaffer/TriageCore/pull/222) into `main` at
+[`fd2be8d`](https://github.com/coreytshaffer/TriageCore/commit/fd2be8d8311b5b43efbc256ab2921eb9d4cec669).
 
 Daybreak reported the Medium finding on TriageCore `main` at
 `6e9eebc5b6208428be440a624c5c28ccf9d33314`, scan `8a91b76`.
@@ -119,6 +120,10 @@ under the same destination check and avoids introducing a new transport policy.
 ## Human approval
 
 Corey Shaffer approved the scope and authorized the ten listed paths on
-November 26, 2026. The grant covers synthetic verification and publication
-of the tested candidate as a draft pull request. Implementation acceptance,
-merge, release, and closeout remain separate human decisions.
+November 26, 2026. That grant covered synthetic verification and publication
+of the tested candidate as a draft pull request.
+
+On November 29, Corey accepted candidate `51ad16e8dcdd8def7989c165ea1474524a087f06`
+and authorized its merge into `main`. [Decision in PR #222](https://github.com/coreytshaffer/TriageCore/pull/222#implementation-acceptance-and-merge-authority)
+
+Release and closeout require separate decisions.

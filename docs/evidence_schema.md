@@ -55,13 +55,18 @@ The schema supports two project goals:
 
 ## Context Budget Fields
 
-These fields are produced by the advisory context budget planner before model
-dispatch. They estimate what the task is about to send or preserve as context;
-they do not replace exact backend token usage.
+Before dispatch, the planner estimates tokens from prompt length and regular
+file size. Runner-reported token counts give actual usage when available.
+
+With [CR-149](change/requests/CR-149-context-pack-metadata-only.md), newly
+written context packs contain budget metadata. Included and excluded items use
+generic labels such as `task_prompt` and `target_file`, with roles, estimates,
+and fixed reasons for the planner's decisions. Older packs may contain prompt
+text, file paths, and excerpts from attachments.
 
 | Field | Meaning |
 | --- | --- |
-| `context_pack_path` | JSON artifact that records the prompt, included context, excluded context, token estimates, and rationale. |
+| `context_pack_path` | Path to the JSON file containing task and runner identifiers, budget estimates, included and excluded item metadata, and budget warnings. |
 | `context_strategy` | Planner version or strategy, currently `context_budget_planner_v1`. |
 | `context_estimated_tokens` | Pre-dispatch context token estimate using the project estimator. |
 | `context_budget_tokens` | Advisory token budget selected for the runner or benchmark category. |
