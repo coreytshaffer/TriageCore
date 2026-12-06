@@ -3055,6 +3055,10 @@ def main():
     from triage_core.build_review_cli import configure_parser as configure_build_review
     configure_build_review(build_review_parser)
 
+    from triage_core import governance_coach
+    coach_parser = subparsers.add_parser("coach", help="Practice a governance decision offline")
+    governance_coach.configure_parser(coach_parser)
+
     # checklist-review
     checklist_review_parser = subparsers.add_parser(
         "checklist-review",
@@ -3408,6 +3412,8 @@ def main():
         exit_code = run_build_review(args)
         if exit_code:
             sys.exit(exit_code)
+    elif args.command == "coach":
+        sys.exit(governance_coach.run(args))
     elif args.command == "checklist-review":
         from triage_core.checklist_review_cli import run as run_checklist_review
         exit_code = run_checklist_review(args)

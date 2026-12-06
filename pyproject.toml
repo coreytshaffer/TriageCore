@@ -12,6 +12,7 @@ authors = [
 requires-python = ">=3.10"
 dependencies = [
     "requests>=2.28.0",
+    "markdown-it-py>=4.3.0,<5",
     "python-dotenv>=1.2.2",
     "psutil>=5.9.0",
     "tomli; python_version < '3.11'",
@@ -48,6 +49,9 @@ tc = "triage_core.tc_cli:main"
 [tool.setuptools.packages.find]
 include = ["triage_core*"]
 exclude = ["tests*", "docs*", "scratch*"]
+
+[tool.setuptools.package-data]
+triage_core = ["coach_example/Applied Principles/Least privilege.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
