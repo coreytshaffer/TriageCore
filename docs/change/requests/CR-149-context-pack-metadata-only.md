@@ -2,10 +2,11 @@
 
 ## Status
 
-Implementation authorized on November 29, 2026. Candidate pending implementation
-acceptance. Daybreak reported
+PR #226 merged into `main` on December 5, 2026, as `631d953`. Separate pre-merge acceptance of the final candidate `ca0f151` and separate pre-merge approval to merge it remain unverified. Release and closeout remain open. [PR #226](https://github.com/coreytshaffer/TriageCore/pull/226) · [Merge commit](https://github.com/coreytshaffer/TriageCore/commit/631d953ca59bfe438231ad6d7ee06e68d3740f3c)
+
+Daybreak reported
 the Low finding in scan `52d998b6` on `8f352d2a94ef468dd8808fceddafb09f9911d9d8`.
-Current `main` is `03413d79b8ae3700944597cacb2b3f7db0a4aa81`. The intervening merge updated
+At the time of the proposal, `main` was `03413d79b8ae3700944597cacb2b3f7db0a4aa81`. The intervening merge updated
 documentation and left the affected code as scanned.
 [Daybreak finding](https://chatgpt.com/mcp-app/connector_openai_defense_factory/open_defense_factory#/findings/raw/rf_wfr_69c9e11592aad1b88aa3e4af1f988a7403adea812f6650d1045d7b6e52d998b6%3Awfo_462132767b4ffe2570bfb8a6b42b2db8efa3a5b9be1db94020110df17719729d%3Aocc_42cbaa0afa9016656c2b5690)
 
@@ -105,7 +106,6 @@ invalid metadata before creating output.
 
 ## Human approval
 
-Corey Shaffer approved the proposal and authorized the six named paths
-on November 29, 2026. The grant covers synthetic verification and
-publication of a tested draft pull request. Implementation acceptance,
-merge, release, and closeout remain separate decisions.
+On November 29, 2026, Corey Shaffer approved the CR-149 proposal and authorized implementation within the six named paths, synthetic verification through the proposed tests, and publication of the tested candidate in a draft pull request. The grant reserved implementation acceptance, merge approval, release, and closeout as separate decisions. [November 29 approval record](https://github.com/coreytshaffer/TriageCore/blob/2b3900beda2d5535de8338fb6e6ed859293b69bb/docs/change/requests/CR-149-context-pack-metadata-only.md#L106-L111)
+
+On December 5, GitHub recorded `coreytshaffer` marking PR #226 ready for review at 4:23:49 p.m. PST and merging `ca0f151` at 4:23:55 p.m. PST. The implementation chat and PR history contain no separate pre-merge decision explicitly accepting that commit or authorizing its merge. [GitHub event timeline](https://api.github.com/repos/coreytshaffer/TriageCore/issues/226/timeline) · [PR metadata](https://api.github.com/repos/coreytshaffer/TriageCore/pulls/226) · [Submitted reviews](https://api.github.com/repos/coreytshaffer/TriageCore/pulls/226/reviews)
