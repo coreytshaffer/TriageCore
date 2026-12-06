@@ -88,7 +88,10 @@ def test_triagedesk_records_draft_and_reaches_next_step(
     ui = Mock()
     ui.ledger = TaskLedger(ledger_dir="ledger")
     ui.prompt_box.get.return_value = prompt
-    ui.files_entry.get.return_value = ""
+    attachment = Path("synthetic-attachment.txt")
+    attachment_body = "Synthetic desktop attachment excerpt"
+    attachment.write_text(attachment_body, encoding="utf-8")
+    ui.files_entry.get.return_value = str(attachment)
     ui.review_timers = {}
     ui._context_runner_label = app.TriageDeskApp._context_runner_label
     ui._model_label = MethodType(app.TriageDeskApp._model_label, ui)
@@ -130,6 +133,9 @@ def test_triagedesk_records_draft_and_reaches_next_step(
 
     assert [(r.method, r.path_url) for r in calls] == [("POST", "/api/chat")] * 2
     assert [r.method for r in original_backend.transport.sends] == ["POST", "POST"]
+    draft_prompt = json.loads(calls[1].body)["messages"][-1]["content"]
+    assert prompt in draft_prompt
+    assert attachment.name in draft_prompt
     replacement.generate.assert_not_called()
     status = ui.status_label.configure.call_args.kwargs["text"]
     if runner == "local":
@@ -156,7 +162,9 @@ def test_triagedesk_records_draft_and_reaches_next_step(
     task_id = events[0]["task_id"]
     assert all(event["task_id"] == task_id for event in events)
     assert events[1]["payload"]["risk_level"] == risk
-    assert Path(events[2]["payload"]["context_pack_path"]).is_file()
+    context = Path(events[2]["payload"]["context_pack_path"]).read_text(encoding="utf-8")
+    assert all(marker not in context for marker in (prompt, attachment.name, attachment_body))
+    assert [item["label"] for item in json.loads(context)["items"]] == ["task_prompt", "target_file"]
     assert events[3]["payload"]["runner"] == ("local_llm" if runner == "local" else "pipeline")
     draft = events[4]["payload"]
     assert draft["status"] == "success"
