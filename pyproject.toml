@@ -48,7 +48,7 @@ tc = "triage_core.tc_cli:main"
 
 [tool.setuptools.packages.find]
 include = ["triage_core*"]
-exclude = ["tests*", "docs*", "scratch*"]
+exclude = ["tests*", "docs*", "scratch*", "assurance*"]
 
 [tool.setuptools.package-data]
 triage_core = ["coach_example/Applied Principles/Least privilege.md"]
