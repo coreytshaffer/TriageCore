@@ -1,6 +1,6 @@
 # CR-150 — Capability-escalation coaching pilot
 
-**Status** Implementation accepted by Corey Shaffer on December 5, 2026. PR review is authorized. Merge requires his separate approval.
+**Status** Corey Shaffer accepted the original implementation at `9712dea`. PR #227 merged on December 5, 2026. Separate pre-merge approval for the final candidate remains unverified. Release and closeout remain open.
 
 **Decision and authority** The project owner selected a CLI exercise and a separate unsynced vault, accepted the pilot design, and explicitly requested its implementation. The bounded change covers the practice command and its dispatcher registration, one packaged example, focused tests, and local verification. Merge, release, and closeout are separate decisions.
 
@@ -31,3 +31,11 @@ The owner authorized the nested-fence correction and tests for lists and blockqu
 The owner authorized the commented-out hint correction on PR #227 and requested tests with and without a visible hint after the comment. The corrected candidate returns for review before any merge decision.
 
 The owner authorized fixes and regression tests for adjacent HTML comments, sections containing only hidden Markdown or structural markers, and links in text with inline comments. The corrected candidate returns for review under the existing merge hold.
+
+### Merge and operator acknowledgment
+
+The last recorded pre-merge instruction authorized the final corrections and retained the merge hold. At 4:13 p.m. PST on December 5, 2026, the corrected candidate `c4b68c4` was reported ready for another review. All six candidate CI jobs passed. [PR #227](https://github.com/coreytshaffer/TriageCore/pull/227) · [Candidate CI run #617](https://github.com/coreytshaffer/TriageCore/actions/runs/47586466879)
+
+At 4:23:06 p.m. PST, GitHub recorded that `coreytshaffer` merged PR #227 into `main`, with final head `c4b68c4` and resulting commit `0545b54`. At 4:29:11 p.m. PST, Corey Shaffer acknowledged the completed merge in the CR-150 implementation chat with the message “Merged.” [GitHub merge metadata](https://api.github.com/repos/coreytshaffer/TriageCore/pulls/227) · [Resulting commit](https://github.com/coreytshaffer/TriageCore/commit/0545b54c235b5a451c254d034b7fa742764343e3)
+
+The PR discussion and implementation chat reviewed for this update contain no separate pre-merge decision explicitly accepting `c4b68c4` or lifting the hold. The acknowledgment was recorded after the merge. Release and closeout remain open.
