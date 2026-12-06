@@ -6,6 +6,8 @@ This file provides a chronological, human-readable record of applied codebase an
 
 ## [Unreleased]
 
+- [CR-153](requests/CR-153-triagecore-assurance-human-authorization-integrity.md) added a test-only harness that checks whether an approved synthetic write reaches its intended destination exactly once. [PR #234](https://github.com/coreytshaffer/TriageCore/pull/234) was squash-merged into `main` at `33e4cb0`. All six required cases passed, and the [hosted assurance report](https://github.com/coreytshaffer/TriageCore/actions/runs/47633813270/artifacts/15981131703) contains `summary.json` and `evidence.jsonl`.
+
 - [CR-152](requests/CR-152-context-pack-identity.md) gives new context packs a stable filename based on the full task ID. The inspector verifies task identity before displaying a context pack. Existing ledger references continue to point to their recorded files.
 
 - Reconciled the duplicate CR-147 identifier on November 29, 2026. [CR-147, legacy CLI offline task packets](requests/CR-147-legacy-cli-offline-task-packets.md), retains its identifier because [PR #224](https://github.com/coreytshaffer/TriageCore/pull/224) merged first. [CR-148, TriageDesk Worker Council proposals](requests/CR-148-triagedesk-council-proposals.md), was accepted and merged under CR-147 in [PR #223](https://github.com/coreytshaffer/TriageCore/pull/223). Both records link to their original acceptance and merge evidence. Council rollout remains a separate decision.
