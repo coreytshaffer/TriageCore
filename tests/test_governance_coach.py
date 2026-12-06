@@ -253,3 +253,75 @@ def test_unclosed_comment_after_visible_hint_hides_the_rest(monkeypatch, capsys,
     code, out, err = practice(monkeypatch, capsys, vault, "h\n")
     assert (code, err) == (0, "")
     assert HINT in out and "Archived wording." not in out and "Previous version." not in out
+
+
+@pytest.mark.parametrize("has_visible_hint", [False, True], ids=["archived-only", "visible-after"])
+@pytest.mark.parametrize("prefix", ["", "Revision history. ", "> "], ids=["block", "inline", "quote-ends"])
+def test_adjacent_comments_keep_archived_heading_hidden(
+    monkeypatch, capsys, vault, has_visible_hint, prefix
+):
+    note = vault / RELATIVE_NOTE
+    question, hint = note.read_text(encoding="utf-8").split("## Hint", 1)
+    archive = prefix + "<!-- Editor note. --> <!--\n## Hint\nArchived wording.\n-->\n\n"
+    note.write_text(question + archive + ("## Hint" + hint if has_visible_hint else ""),
+                    encoding="utf-8")
+
+    for choice in ("\n", "h\n"):
+        code, out, err = practice(monkeypatch, capsys, vault, choice)
+        if has_visible_hint:
+            assert (code, err) == (0, "")
+            assert QUESTION in out and "Archived wording." not in out
+            assert (HINT in out) == (choice == "h\n")
+            assert ("obsidian://" in out) == (REFERENCE in out) == (choice == "h\n")
+        else:
+            assert code == 2 and out == "" and "## Hint" in err
+
+
+@pytest.mark.parametrize("section_text", [QUESTION, HINT], ids=["question", "hint"])
+@pytest.mark.parametrize("markup", [
+    "[worksheet]: https://example.invalid/worksheet",
+    ">",
+    "-",
+    "---",
+    "<span></span>",
+], ids=["reference-definition", "empty-quote", "empty-list", "divider", "empty-html"])
+def test_section_requires_visible_prose(monkeypatch, capsys, vault, section_text, markup):
+    note = vault / RELATIVE_NOTE
+    sample = note.read_text(encoding="utf-8")
+    note.write_text(sample.replace(section_text, "<!-- Archived. -->\n\n" + markup),
+                    encoding="utf-8")
+    code, out, err = practice(monkeypatch, capsys, vault, "h\n")
+    assert code == 2 and out == "" and "Provide text" in err
+
+
+def test_inline_comment_preserves_authored_link_and_literal(monkeypatch, capsys, vault):
+    note = vault / RELATIVE_NOTE
+    sample = note.read_text(encoding="utf-8")
+    link = '[**the worksheet**](https://example.invalid/worksheet "Study copy")'
+    wording = f"Review {link}, then type `<!-- editor -->`."
+    note.write_text(sample.replace(HINT, wording + " <!-- editor -->"), encoding="utf-8")
+    code, out, err = practice(monkeypatch, capsys, vault, "h\n")
+    assert (code, err) == (0, "")
+    assert wording + "\n" in out and out.count("<!-- editor -->") == 1
+
+
+def test_reference_link_and_definition_survive_editor_comment(monkeypatch, capsys, vault):
+    note = vault / RELATIVE_NOTE
+    sample = note.read_text(encoding="utf-8")
+    link = "Read [the worksheet][guide]."
+    definition = "[guide]: https://example.invalid/worksheet"
+    hint = link + " <!-- editor -->\n\n" + definition
+    note.write_text(sample.replace(HINT, hint), encoding="utf-8")
+    code, out, err = practice(monkeypatch, capsys, vault, "h\n")
+    assert (code, err) == (0, "")
+    assert link in out and definition in out and "editor" not in out
+
+
+@pytest.mark.parametrize("comment", ["<!-->", "<!--->"])
+def test_short_inline_comment_preserves_following_text(monkeypatch, capsys, vault, comment):
+    note = vault / RELATIVE_NOTE
+    sample = note.read_text(encoding="utf-8")
+    note.write_text(sample.replace(HINT, "Read " + comment + "the worksheet."), encoding="utf-8")
+    code, out, err = practice(monkeypatch, capsys, vault, "h\n")
+    assert (code, err) == (0, "")
+    assert "Read the worksheet." in out

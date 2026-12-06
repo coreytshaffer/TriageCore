@@ -29,3 +29,5 @@ The owner authorized a corrective update on PR #227 for fenced headings, redirec
 The owner authorized the nested-fence correction and tests for lists and blockquotes on PR #227. The coach uses the locally installed CommonMark parser to locate fenced blocks before displaying the lesson. The corrected implementation awaits review and separate merge approval.
 
 The owner authorized the commented-out hint correction on PR #227 and requested tests with and without a visible hint after the comment. The corrected candidate returns for review before any merge decision.
+
+The owner authorized fixes and regression tests for adjacent HTML comments, sections containing only hidden Markdown or structural markers, and links in text with inline comments. The corrected candidate returns for review under the existing merge hold.

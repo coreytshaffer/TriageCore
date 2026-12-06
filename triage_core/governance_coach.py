@@ -1,7 +1,6 @@
 """One offline, source-linked governance exercise."""
 
 import codecs
-import re
 import sys
 import unicodedata
 from pathlib import Path
@@ -23,77 +22,152 @@ def configure_parser(parser):
     practice.add_argument("--vault", required=True, help="Path to the separate local study vault")
 
 
-def _inline_leaves(children):
+def _comment_span(state, silent):
+    """Record source offsets while Markdown handles code spans, escapes and links."""
+    start = state.pos
+    if not state.src.startswith("<!--", start):
+        return False
+    if state.src.startswith(("<!-->", "<!--->"), start):
+        stop = state.src.index(">", start) + 1
+    else:
+        close = state.src.find("-->", start + 4, state.posMax)
+        stop = close + 3 if close >= 0 else None
+    state.pos = state.posMax if stop is None else stop
+    if not silent:
+        state.env["comments"].append((start, state.pos))
+        state.env["unclosed"] = stop is None
+    return True
+
+
+def _strip_comments(scanner, source):
+    if "<!--" not in source:
+        return source, False
+    env = {"comments": [], "unclosed": False}
+    scanner.parseInline(source, env)
+    parts = []
+    cursor = 0
+    for start, end in env["comments"]:
+        parts.append(source[cursor:start])
+        cursor = end
+    parts.append(source[cursor:])
+    return "".join(parts), env["unclosed"]
+
+
+def _uncomment(body):
+    """Strip comments before section parsing, using Markdown to locate prose blocks."""
+    if "<!--" not in body:
+        return body
+    from markdown_it import MarkdownIt
+    from markdown_it.rules_block import heading, html_block, lheading, paragraph
+
+    # The link rule scans label text at its original offsets. Use it for image
+    # labels too, since the image rule normally reparses a detached substring.
+    scanner = MarkdownIt("commonmark").disable("image")
+    scanner.inline.ruler.before("html_inline", "study_comment", _comment_span)
+    lines = body.splitlines(keepends=True)
+    edits = []
+
+    def scan_block(rule):
+        def scan(state, start, end, silent):
+            if silent or not rule(state, start, end, False):
+                return False
+            stop = state.line
+            source = "".join(lines[start:stop])
+            if "<!--" not in source:
+                return True
+            text, unclosed = _strip_comments(scanner, source)
+            # A new comment can open on the closing line of the previous one.
+            # Consume it before Markdown sees any archived headings or fences.
+            while unclosed and stop < len(lines):
+                _, closing, tail = lines[stop].partition("-->")
+                stop += 1
+                if closing:
+                    suffix, unclosed = _strip_comments(scanner, tail)
+                    text += suffix
+            edits.append((start, stop, text))
+            state.line = min(stop, end)
+            return True
+
+        return scan
+
+    def skip_archived_lines(state, start, end, silent):
+        # An outer container may resume inside a comment consumed in a nested one.
+        if not edits or start >= edits[-1][1]:
+            return False
+        if not silent:
+            state.line = min(end, edits[-1][1])
+        return True
+
+    blocks = MarkdownIt("commonmark").disable("inline")
+    blocks.block.ruler.before("code", "archived_lines", skip_archived_lines)
+    for rule in (html_block, heading, lheading, paragraph):
+        blocks.block.ruler.before(rule.__name__, "study_" + rule.__name__, scan_block(rule))
+    blocks.parse(body)
+    parts = []
+    cursor = 0
+    for start, end, text in edits:
+        parts.extend(lines[cursor:start])
+        parts.append(text)
+        cursor = end
+    parts.extend(lines[cursor:])
+    return "".join(parts)
+
+
+def _has_visible_text(children):
     for child in children:
-        if child.children:
-            yield from _inline_leaves(child.children)
-        else:
-            yield child
-
-
-def _without_inline_comments(token):
-    """Keep the original Markdown unless this paragraph contains an actual comment."""
-    if "<!--" not in token.content:
-        return None
-    leaves = list(_inline_leaves(token.children or []))
-    if not any(child.type == "html_inline" and child.content.startswith("<!--") for child in leaves):
-        return None
-    return "".join(
-        "\n" if child.type in ("softbreak", "hardbreak") else child.content
-        for child in leaves if child.type != "html_inline"
-    )
+        if child.type in ("text", "code_inline") and child.content.strip():
+            return True
+        if child.children and _has_visible_text(child.children):
+            return True
+    return False
 
 
 def _lesson_sections(body):
-    """Collect source lines under real, top-level lesson headings."""
+    """Copy authored lines from blocks containing visible text under lesson headings."""
     from markdown_it import MarkdownIt
 
+    body = _uncomment(body)
     lines = body.split("\n")
-    tokens = MarkdownIt("commonmark").parse(body)
+    parser = MarkdownIt("commonmark", {"inline_definitions": True})
+    tokens = parser.parse(body)
     sections = {}
+    with_prose = set()
     active = None
-    cursor = 0
+    previous_end = 0
     for index, token in enumerate(tokens):
-        if token.map is None:
-            continue
-        start, end = token.map
-        if start < cursor:
-            continue
         if token.type == "heading_open" and token.level == 0:
-            if active is not None:
-                active.extend(lines[cursor:start])
             active = None
-            heading = tokens[index + 1]
-            name = _without_inline_comments(heading)
-            if name is None:
-                name = heading.content
-            name = name.strip()
+            name = tokens[index + 1].content.strip()
             if token.tag == "h2" and name in ("Question", "Hint"):
                 if name in sections:
                     raise ValueError(f"Keep only one ## {name} section.")
-                active = sections[name] = []
-        elif active is not None:
-            if token.type == "fence":
-                replacement = ""
-            elif token.type == "html_block" and "<!--" in token.content:
-                replacement = re.sub(
-                    r"<!--.*?(?:-->|\Z)", "", token.content, flags=re.DOTALL
-                ).rstrip("\n")
-            elif token.type == "inline":
-                replacement = _without_inline_comments(token)
-                if replacement is None:
-                    continue
-            else:
-                continue
-            active.extend(lines[cursor:start])
-            if replacement:
-                active.append(replacement)
+                active = name
+                sections[name] = []
+            previous_end = token.map[1]
+            continue
+        if active is None or token.map is None or token.map[0] < previous_end:
+            continue
+        if token.type == "inline":
+            visible = _has_visible_text(token.children or [])
+        elif token.type == "code_block":
+            visible = bool(token.content.strip())
+        elif token.type == "html_block":
+            visible = _has_visible_text(parser.parseInline(token.content)[0].children or [])
+        elif token.type == "definition":
+            visible = False  # Keep authored reference targets alongside genuine prose.
         else:
             continue
-        cursor = end
-    if active is not None:
-        active.extend(lines[cursor:])
-    return sections
+        if visible:
+            with_prose.add(active)
+        elif token.type != "definition":
+            continue
+        start, end = token.map
+        section = sections[active]
+        if section:
+            section.extend(line for line in lines[previous_end:start] if not line.strip())
+        section.extend(lines[start:end])
+        previous_end = end
+    return {name: sections[name] for name in with_prose}
 
 
 def _check_printable(text):
@@ -123,8 +197,6 @@ def _lesson(raw):
     hint = "\n".join(sections.get("Hint", [])).strip()
     if not question or not hint:
         raise ValueError("Provide text under both '## Question' and '## Hint'.")
-    # Inline Markdown can decode character references when a comment is removed.
-    _check_printable(question + hint)
     return question, hint
 
 
