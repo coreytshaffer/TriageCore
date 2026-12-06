@@ -4,6 +4,8 @@
 
 **Implementation authority and human approval** After the design merged in [PR #230](https://github.com/coreytshaffer/TriageCore/pull/230), Corey Shaffer authorized implementation of the recorded design, regression tests for all five criteria, and a pull request for review. The grant covers context-pack naming and publication, ledger-backed inspector previews, and verification through the CLI and desktop paths. Implementation acceptance and merge await separate approval. Release and closeout remain open.
 
+After review of `29eee8a` on [PR #231](https://github.com/coreytshaffer/TriageCore/pull/231), Corey authorized the equivalent-path correction, regression tests, and a CI recheck. The corrected candidate returns for review under the existing merge hold.
+
 ## Problem
 
 At `main@2cf4168`, the context-pack writer stores the full task ID in JSON but uses only its first eight characters in the filename. Two distinct tasks in one ledger directory can therefore record the same artifact path. A later successful write replaces the earlier pack. If that path is the latest artifact, the inspector can display its contents under the wrong task. Source review established the defect. Historical evidence loss remains unverified. [Writer](https://github.com/coreytshaffer/TriageCore/blob/2cf4168da555d5a745d6a4e24bc77a350d86f61f/triage_core/context_budget.py#L272-L315) · [Inspector read](https://github.com/coreytshaffer/TriageCore/blob/2cf4168da555d5a745d6a4e24bc77a350d86f61f/triage_core/task_ledger.py#L400-L415)

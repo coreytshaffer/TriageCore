@@ -172,15 +172,57 @@ class TaskContext:
     artifact_preview_diagnostic: Optional[str] = None
 
 
-def _read_context_pack_preview(path: str, task_id: str) -> tuple[Optional[str], Optional[str]]:
-    """Return the verified text from one read, or a diagnostic safe to display."""
+def _resolved_artifact_path(path: str) -> str:
+    # Non-strict resolution also matches alternate spellings of a missing pack.
     try:
-        with open(path, encoding="utf-8") as handle:
-            text = handle.read()
-    except UnicodeDecodeError:
-        return None, "Context pack is not valid UTF-8."
+        return os.path.realpath(path)
     except (OSError, ValueError):
-        return None, "Context pack unavailable."
+        return path
+
+
+def _is_context_pack_reference(path: str, recorded_paths: set[str], fd: Optional[int] = None) -> bool:
+    if path in recorded_paths:
+        return True
+    if not recorded_paths:
+        return False
+    resolved = _resolved_artifact_path(path)
+    if any(_resolved_artifact_path(recorded) == resolved for recorded in recorded_paths):
+        return True
+
+    # Hard links have different names. Use the open handle's identity when available.
+    try:
+        selected = os.fstat(fd) if fd is not None else os.stat(path)
+    except (OSError, ValueError):
+        return False
+    for recorded in recorded_paths:
+        try:
+            if os.path.samestat(selected, os.stat(recorded)):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _read_artifact_preview(
+    path: str, task_id: str, pack_paths: set[str]
+) -> tuple[Optional[str], Optional[str]]:
+    try:
+        handle = open(path, encoding="utf-8")
+    except (OSError, ValueError):
+        if _is_context_pack_reference(path, pack_paths):
+            return None, "Context pack unavailable."
+        if not os.path.exists(path):
+            return None, None
+        raise
+    with handle:
+        if not _is_context_pack_reference(path, pack_paths, handle.fileno()):
+            return handle.read(), None
+        try:
+            text = handle.read()
+        except UnicodeDecodeError:
+            return None, "Context pack is not valid UTF-8."
+        except OSError:
+            return None, "Context pack unavailable."
     try:
         pack = decode_evaluation_json(text)
     except EvaluationJSONDecodeError:
@@ -429,20 +471,18 @@ class TaskLedger:
         latest_text = None
         preview_diagnostic = None
         if artifact_paths:
-            latest_path = artifact_paths[-1]
-            # Historical pack references may use any filename. Trust the event type.
-            pack_payloads = (
-                event.get("payload", {}) for event in events
-                if event.get("event_type") == "context_budgeted"
+            pack_paths = set()
+            for event in events:
+                if event.get("event_type") != "context_budgeted":
+                    continue
+                payload = event.get("payload", {})
+                for key in ("context_pack_path", "artifact_path"):
+                    recorded = payload.get(key)
+                    if isinstance(recorded, str) and recorded:
+                        pack_paths.add(recorded)
+            latest_text, preview_diagnostic = _read_artifact_preview(
+                artifact_paths[-1], task_id, pack_paths
             )
-            if any(
-                latest_path in (payload.get("context_pack_path"), payload.get("artifact_path"))
-                for payload in pack_payloads
-            ):
-                latest_text, preview_diagnostic = _read_context_pack_preview(latest_path, task_id)
-            elif os.path.exists(latest_path):
-                with open(latest_path, "r", encoding="utf-8") as f:
-                    latest_text = f.read()
 
         total_tok = record.total_tokens or ((record.estimated_input_tokens or 0) + (record.estimated_output_tokens or 0))
         telemetry_summary = {
