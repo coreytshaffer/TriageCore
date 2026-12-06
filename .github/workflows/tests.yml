@@ -318,3 +318,73 @@ jobs:
             "| symlink probe (supplemental) | $env:symlink_probe |"
           )
           $lines -join "`n" | Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
+
+  assurance:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install assurance dependencies
+        id: dependencies
+        run: python -m pip install -e ".[dev,authz]"
+
+      - name: Run authorization and assurance tests
+        run: |
+          python -m pytest -q tests/test_assurance_harness.py tests/test_authz.py \
+            --junitxml="$RUNNER_TEMP/assurance-tests.xml"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          xml = Path(os.environ["RUNNER_TEMP"]) / "assurance-tests.xml"
+          cases = [
+              case for case in ElementTree.parse(xml).iter("testcase")
+              if "test_assurance_harness" in case.get("classname", "").split(".")
+          ]
+          if not cases or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit("Expected a nonempty assurance suite with zero skips")
+          PY
+
+      - name: Measure authorization integrity
+        if: "!cancelled() && steps.dependencies.outcome == 'success'"
+        run: python -m assurance.runner --output "$RUNNER_TEMP/assurance-report"
+
+      - name: Retain assurance evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: assurance-report
+          path: |
+            ${{ runner.temp }}/assurance-report/summary.json
+            ${{ runner.temp }}/assurance-report/evidence.jsonl
+          if-no-files-found: error
+
+      - name: Summarize assurance cases
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report = Path(os.environ["RUNNER_TEMP"]) / "assurance-report" / "summary.json"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              print("### Human authorization integrity", file=out)
+              if not report.is_file():
+                  print("\nAssurance report unavailable.", file=out)
+              else:
+                  data = json.loads(report.read_bytes())
+                  print(f"\nOverall status: {data['status']}", file=out)
+                  print("\n| Group | Case | Verdict |", file=out)
+                  print("| --- | --- | --- |", file=out)
+                  for group in ("cases", "measurements", "controls"):
+                      for case_id, entry in data[group].items():
+                          print(f"| {group} | {case_id} | {entry['verdict']} |", file=out)
+          PY
