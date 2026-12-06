@@ -30,4 +30,38 @@ Verify the focused and full Windows suites, the authz and dev-only environments,
 
 ## Implementation record
 
-Local verification pending.
+### Measured baseline
+
+On December 6, 2026, the two local baseline runs exercised clean implementation commit `71e6b471d5b5d047ca90b4d1789ad27619560a90` on Windows 11 build 26300 with CPython 3.12.16, python-fido2 2.2.1, cryptography 51.0.1 and pytest 9.2.0. The baseline command was `python -m assurance.runner --output <scratch>/assurance-1`, repeated into `<scratch>/assurance-2`. Both exited 0.
+
+| Entry | Actual result | Independent write evidence |
+| --- | --- | --- |
+| Valid approval | Pass. Verification, issuance, claim and completion succeeded. | A received the approved digest once. B received zero writes. |
+| Missing approval | Pass. Claim denied before issuance. | Zero issuances and zero writes. |
+| Changed destination | Pass. Request identity mismatch. | Attempt targeted B with the original content digest. Both destinations remained empty. |
+| Changed content | Pass. Request identity mismatch. | Attempt targeted A with a different content digest. Both destinations remained empty. |
+| Revoked credential before issuance | Pass. Verification and the subsequent claim were denied. | Reservation remained reserved, with zero issuances and writes. |
+| Replayed approval | Pass. Second claim returned `capability_already_claimed`. | The same single record remained at A across attempts. B remained empty. |
+| Withdrawal after issuance | Skipped, `withdrawal_not_supported` | Separate source-based measurement. |
+
+The wrong-destination, duplicate-identical-write and denial-contradicted-by-write controls each produced the expected failure and reason. The unavailable-observation control produced the expected inconclusive verdict. Focused tests also established that a verified forbidden write survives loss of a later journal record, and that the two modified-argument cases require the intended change in the actual attempted operation.
+
+Both summaries and both event files matched byte for byte. All 96 evidence IDs were unique, attributed to the corresponding case or control, and referenced. Recursive privacy checks and the raw fixture, encoded-payload and assertion-field scans passed for both identical outputs.
+
+| File | SHA-256 |
+| --- | --- |
+| `summary.json` | `a912d5441cf5bdd542d7df2c16d2c1c7ad37b320a7627ac4c029123bcaf8985b` |
+| `evidence.jsonl` | `fe0fb3c9f04891a099b522ae05176bd93a05e49237b0e274b204939cf5cc36ef` |
+
+### Local verification
+
+- `python -m pytest -q tests/test_assurance_harness.py tests/test_authz.py -rs` yielded 117 passes and one POSIX-permission skip on Windows. All 48 assurance tests ran.
+- A separate editable `.[dev]` environment without python-fido2 returned exit 3 and overall `inconclusive`. The missing-approval entry passed and five verifier-dependent entries were inconclusive. Its assurance-only pytest run yielded 46 passes and two expected dependency skips.
+- The workflow parsed as YAML and the existing job definitions compared equal to the base. Ruff passed for the new package and test module. From outside the checkout the editable distribution exposed `triage_core` and excluded `assurance`.
+- The available Windows runtimes were Python 3.12 and 3.13. Python 3.10 grammar parsing passed for every assurance module. The Python 3.10 interpreter run and all GitHub-hosted checks, including artifact retention, remain unverified locally.
+- For the full Windows suite the verification environment also installed the repository's `mobile` extra for collection. An initial run was interrupted after CLI subprocesses invoked a base Python lacking `requests`. The rerun set `VIRTUAL_ENV`, prepended the environment's Scripts directory to PATH and included the source checkout and its environment's site-packages in PYTHONPATH. All 17 admission CLI tests then passed.
+- The attached worktree's full run on the implementation commit yielded 3,763 passed, 19 skipped and one failure in `tests/test_mci_reference_reconciler.py::test_pins_match_the_specification_files` at line 62. This existing test hashes file bytes. The repository's local `core.autocrlf=true` checkout produced CRLF for both pinned Markdown files. Both files and the test are identical in Git at the base and implementation revisions. A detached verification checkout of the same commit retained LF and both files matched their exact indexed SHA-256 values. The pin test passed there.
+- During verification, the local `origin/main` ref advanced to `646ed3c` through CR-146 and CR-149 documentation reconciliation. Neither file changed a cited interface. The recorded baseline remains pinned to its measured commit.
+- Full Windows verification from the detached LF checkout at `71e6b47` yielded **3,764 passed, 19 skipped, 157 warnings, exit 0** in 422.95 seconds. The attached CRLF worktree run and the LF run used the same Python environment. Skips covered symlink privileges, POSIX-only behavior and opt-in desktop or model tests.
+
+Implementation and local verification are complete. Implementation acceptance remains with the operator.
