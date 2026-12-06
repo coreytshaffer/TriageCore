@@ -5,8 +5,8 @@
 | Stage | Operator decision |
 | --- | --- |
 | Proposal, design, implementation authority | Granted together by the operator's 2026-12-06 instruction to implement this plan, bounded to the paths and actions below. |
-| Implementation acceptance | Pending operator review of the local baseline. |
-| Merge, release, closeout | Outside this grant. |
+| Implementation acceptance | The operator accepted the implementation and its recorded baseline on December 6, 2026. See the acceptance record below. |
+| Push, PR creation, merge, release, closeout | Outside this grant. |
 
 Work proceeds on the local branch `claude/cr-153-assurance-v0.1` in the Codex-managed CR-153 worktree. The grant covers local commits and verification through the baseline record. Publication, branch protection, backlog and change-log entries are outside this stage.
 
@@ -64,4 +64,6 @@ Both summaries and both event files matched byte for byte. All 96 evidence IDs w
 - During verification, the local `origin/main` ref advanced to `646ed3c` through CR-146 and CR-149 documentation reconciliation. Neither file changed a cited interface. The recorded baseline remains pinned to its measured commit.
 - Full Windows verification from the detached LF checkout at `71e6b47` yielded **3,764 passed, 19 skipped, 157 warnings, exit 0** in 422.95 seconds. The attached CRLF worktree run and the LF run used the same Python environment. Skips covered symlink privileges, POSIX-only behavior and opt-in desktop or model tests.
 
-Implementation and local verification are complete. Implementation acceptance remains with the operator.
+### Operator acceptance
+
+On December 6, 2026, the operator accepted CR-153 implementation commit `71e6b471d5b5d047ca90b4d1789ad27619560a90` and the local baseline recorded in `65cc62ca56a686a7d2ca9a23ef00770efa97b7a6`. The operator authorized recording that decision in this CR and committing it locally.
