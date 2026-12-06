@@ -1,10 +1,10 @@
 # CR-152 — Preserve context-pack identity across writes
 
-**Status** Corey Shaffer approved the design and acceptance criteria on December 5, 2026, and authorized opening this documentation PR for review.
+**Status.** Implementation merged and verified on `main`. Release and closeout remain open.
 
-**Implementation authority and human approval** After the design merged in [PR #230](https://github.com/coreytshaffer/TriageCore/pull/230), Corey Shaffer authorized implementation of the recorded design, regression tests for all five criteria, and a pull request for review. The grant covers context-pack naming and publication, ledger-backed inspector previews, and verification through the CLI and desktop paths. Implementation acceptance and merge await separate approval. Release and closeout remain open.
+**Approval and merge.** Corey Shaffer approved the CR-152 design and all five acceptance criteria. After the design merged in PR #230, he authorized implementation, regression tests, and a PR for review. Following review of the equivalent-path and Windows directory case-sensitivity fixes, Corey explicitly approved merging PR #231 at `44356ba`. PR #231 merged into `main` as `0a5a58f`. The merge commit’s file tree exactly matched the approved commit. [Design PR #230](https://github.com/coreytshaffer/TriageCore/pull/230) · [Implementation PR #231](https://github.com/coreytshaffer/TriageCore/pull/231) · [Merge commit](https://github.com/coreytshaffer/TriageCore/commit/0a5a58f9252cd0cdb9c6a9fcacd4734a486b6b76)
 
-After review of `29eee8a` on [PR #231](https://github.com/coreytshaffer/TriageCore/pull/231), Corey authorized the equivalent-path correction, regression tests, and a CI recheck. The corrected candidate returns for review under the existing merge hold.
+**Verification.** All six post-merge CI jobs passed on `main` at `0a5a58f`. A local Windows run against the same file tree passed 200 tests, with 8 platform or desktop-session skips. All three missing-pack regressions passed. A case-only alias produced the expected diagnostic in a case-insensitive directory, while a case-sensitive directory and a different parent directory kept the paths distinct. Across four committed exports, all 29 distinct legacy task/path references returned matching content and the expected task ID through both the recorded path and its absolute spelling. [Post-merge CI run #629](https://github.com/coreytshaffer/TriageCore/actions/runs/47619817877)
 
 ## Problem
 
