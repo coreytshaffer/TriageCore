@@ -8,9 +8,12 @@
 | Implementation acceptance | The operator accepted the implementation and its recorded baseline on December 6, 2026. See the acceptance record below. |
 | Push and draft PR | The operator separately authorized publishing the accepted branch and opening PR #234 against `main`. |
 | Merge | GitHub recorded the squash merge of PR #234 on December 6, 2026. |
-| Release and closeout | Outside this grant. |
+| Closeout | **Closed by operator authorization on December 6, 2026.** The closeout baseline is [`4e2172a`](https://github.com/coreytshaffer/TriageCore/commit/4e2172a2464b42ed0f9f1741ce4a1e973c107457), where [PR #235](https://github.com/coreytshaffer/TriageCore/pull/235) recorded the implementation merge and verified CI artifact on `main`. |
+| Release | Outside the closeout grant. |
 
 Implementation and local verification took place on `claude/cr-153-assurance-v0.1`. After the squash merge, the operator authorized a local documentation commit recording the merge and hosted CI evidence in this CR and the change log.
+
+The closeout grant covers only updates to this CR and the change log and a local documentation commit. Push and PR creation are outside this grant.
 
 ## Identifier and base
 
