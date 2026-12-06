@@ -192,6 +192,12 @@ def _is_context_pack_reference(path: str, recorded_paths: set[str], fd: Optional
     # Hard links have different names. Use the open handle's identity when available.
     try:
         selected = os.fstat(fd) if fd is not None else os.stat(path)
+    except FileNotFoundError:
+        if os.name == "nt" and fd is None:
+            from triage_core.windows_path_case import matches_missing_name
+
+            return matches_missing_name(resolved, (_resolved_artifact_path(p) for p in recorded_paths))
+        return False
     except (OSError, ValueError):
         return False
     for recorded in recorded_paths:

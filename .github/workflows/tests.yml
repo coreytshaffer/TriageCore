@@ -206,6 +206,9 @@ jobs:
           }
           "workspace_filesystem=$fs" | Out-File -Append -FilePath $env:GITHUB_ENV
 
+      - name: Check missing context-pack previews on Windows
+        run: python -m pytest -q -rs tests/test_task_ledger.py::test_missing_pack_with_case_variant
+
       - name: Run mandatory Windows executor group
         shell: pwsh
         run: |

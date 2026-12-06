@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import uuid
 import tempfile
 from types import SimpleNamespace
@@ -456,6 +457,49 @@ def test_missing_equivalent_pack_path_keeps_its_diagnostic(tmp_path, monkeypatch
     assert ctx.artifact_paths == ["missing.json", latest]
     assert ctx.latest_artifact_text is None
     assert ctx.artifact_preview_diagnostic == "Context pack unavailable."
+
+
+@pytest.mark.parametrize("directory_mode", [
+    "default",
+    "different-parent",
+    pytest.param("sensitive", marks=pytest.mark.skipif(os.name != "nt", reason="Windows directory flag")),
+])
+def test_missing_pack_with_case_variant(tmp_path, directory_mode):
+    directory = tmp_path / "packs"
+    directory.mkdir()
+    if directory_mode == "sensitive":
+        result = subprocess.run(
+            ["fsutil.exe", "file", "setCaseSensitiveInfo", str(directory), "enable"],
+            capture_output=True,
+        )
+        if result.returncode:
+            pytest.skip("Windows cannot enable case sensitivity in this temporary directory")
+
+    latest_parent = directory
+    if directory_mode == "different-parent":
+        latest_parent = tmp_path / "reports"
+        latest_parent.mkdir()
+
+    recorded = directory / "receipt.json"
+    latest = latest_parent / "RECEIPT.JSON"
+    recorded.write_text('{"task_id":"selected"}', encoding="utf-8")
+    was_same_file = latest.exists() and latest.samefile(recorded)
+    if directory_mode != "default":
+        assert not was_same_file
+    if os.name != "nt" and was_same_file:
+        pytest.skip("Windows-specific case-insensitive lookup")
+
+    ledger = TaskLedger(ledger_dir=str(tmp_path))
+    ledger.append_event("selected", "context_budgeted", {"context_pack_path": str(recorded)})
+    ledger.append_event("selected", "supervisor_reviewed", {"supervisor_artifact_path": str(latest)})
+    ledger_bytes = Path(ledger.ledger_path).read_bytes()
+    recorded.unlink()
+
+    ctx = ledger.get_task_context("selected")
+    assert ctx.artifact_paths == [str(recorded), str(latest)]
+    assert Path(ledger.ledger_path).read_bytes() == ledger_bytes
+    assert ctx.latest_artifact_text is None
+    assert ctx.artifact_preview_diagnostic == ("Context pack unavailable." if was_same_file else None)
 
 
 def test_unreadable_hard_link_to_pack_keeps_its_diagnostic(tmp_path, monkeypatch):
