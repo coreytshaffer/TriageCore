@@ -2,11 +2,9 @@
 
 ## Status and Verification Basis
 
-**Level 3 — implemented reviewer sequence, disconnected from the current runtime.**
-Verified against local `main` at `6d585268` on 2026-08-01. Re-pinned after CR-DD-013's
-documentation-only closeout; no production, test, workflow, schema, or architecture file
-changed between the two pins. The executor is Windows/NTFS specific and no current runtime
-module calls it.
+The original executor sequence was verified at `6d585268`. CR-154 calls it from
+the [operator replacement pilot](../operations/operator-replacement-pilot.md)
+after an evidenced claim. The mechanism retains its original operating profile.
 
 ## Claim Supported
 
@@ -108,8 +106,8 @@ There is no retry, path-based fallback, or automatic rollback.
 
 ## Non-Claims
 
-- No claim that the executor is wired to authorization, reservation, capability claiming,
-  `tc run`, or ledger persistence.
+- The operator orchestrator owns authorization, claim and evidence persistence. The
+  executor's return value describes filesystem observations; `tc run` is a separate path.
 - No claim of cross-process locking; `_EXECUTION_LOCK` is process-local only.
 - No claim that the identity re-probe eliminates the target-name race.
 - No claim of automatic rollback after mutation.

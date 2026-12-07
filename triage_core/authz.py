@@ -64,6 +64,7 @@ from triage_core.capability_claims import (
     CapabilityStoreError,
     default_db_path,
 )
+from triage_core.evaluation_json import decode_evaluation_json
 from triage_core.privacy_invariants import assert_persistent_privacy_safe
 from triage_core.task_ledger import TaskLedger
 
@@ -923,14 +924,45 @@ class CredentialStore:
     verifications reject them.
     """
 
-    def __init__(self, ledger_dir: str = ".triagecore"):
+    def __init__(
+        self, ledger_dir: str = ".triagecore", *, require_valid_registry: bool = False
+    ):
         self.path = os.path.join(ledger_dir, AUTHZ_DIR_NAME, CREDENTIALS_FILE_NAME)
+        self._require_valid_registry = require_valid_registry
 
     def load(self) -> List[EnrolledCredential]:
-        if not os.path.exists(self.path):
+        if not self._require_valid_registry and not os.path.exists(self.path):
             return []
         with open(self.path, "r", encoding="utf-8") as handle:
-            raw = json.load(handle)
+            if self._require_valid_registry:
+                raw = decode_evaluation_json(handle.read())
+            else:
+                raw = json.load(handle)
+        if self._require_valid_registry:
+            if not isinstance(raw, dict) or raw.get("schema") != CREDENTIALS_SCHEMA:
+                raise AuthzError("invalid enrollment registry")
+            entries = raw.get("credentials")
+            if not isinstance(entries, list):
+                raise AuthzError("invalid enrollment entries")
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise AuthzError("invalid enrollment entry")
+                # The timestamp default is for new enrollments; rereads must use stored data.
+                if "enrolled_at" not in entry:
+                    raise AuthzError("missing enrollment timestamp")
+                # In the v2 envelope only the revocation flag is a JSON boolean.
+                # The dataclass constructor checks required and unknown names.
+                for name, value in entry.items():
+                    expected = bool if name == "revoked" else str
+                    if not isinstance(value, expected):
+                        raise AuthzError("invalid enrollment field type")
+                # The v2 writer persists both fields together. Strict readers must
+                # not infer an active key from an incomplete revocation record.
+                if (
+                    "revoked_at" not in entry
+                    or entry.get("revoked") is not bool(entry["revoked_at"])
+                ):
+                    raise AuthzError("inconsistent enrollment revocation state")
         return [EnrolledCredential(**item) for item in raw.get("credentials", [])]
 
     def save(self, credentials: List[EnrolledCredential]) -> None:

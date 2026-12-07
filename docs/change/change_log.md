@@ -6,6 +6,8 @@ This file provides a chronological, human-readable record of applied codebase an
 
 ## [Unreleased]
 
+- [CR-154](requests/CR-154-operator-mediated-replacement.md) adds an operator-only single-target Windows/NTFS replacement pilot, bounded outcome reporting and a separate native assurance profile. See the [operator procedure](../operations/operator-replacement-pilot.md) for qualification and recovery.
+
 - [CR-153](requests/CR-153-triagecore-assurance-human-authorization-integrity.md) added a test-only harness that checks whether an approved synthetic write reaches its intended destination exactly once. [PR #234](https://github.com/coreytshaffer/TriageCore/pull/234) was squash-merged into `main` at `33e4cb0`. All six required cases passed, and the [hosted assurance report](https://github.com/coreytshaffer/TriageCore/actions/runs/47633813270/artifacts/15981131703) contains `summary.json` and `evidence.jsonl`. The operator authorized documentation-only closeout on December 6, 2026, at `4e2172a`, the squash merge of [PR #235](https://github.com/coreytshaffer/TriageCore/pull/235).
 
 - [CR-152](requests/CR-152-context-pack-identity.md) gives new context packs a stable filename based on the full task ID. The inspector verifies task identity before displaying a context pack. Existing ledger references continue to point to their recorded files.

@@ -2,57 +2,28 @@
 
 ## Status and Verification Basis
 
-**Level 2/3 — implemented but disconnected foundations.** Verified against local `main` at
-`6d585268` on 2026-08-01. Re-pinned after CR-DD-013's documentation-only closeout; no
-production, test, workflow, schema, or architecture file changed between the two pins. No
-current runtime module imports these pieces to form one complete execution workflow.
+CR-154 composes the existing libraries in one local operator command. The original
+foundation census at `6d585268` established the contracts independently. The pilot
+builds on the CR-153 baseline at `cd6bdc9`.
 
-## Claim Supported
+## Claim supported
 
-TriageCore contains bounded contracts for an exact content effect, atomic request
-reservation and capability binding, atomic capability claiming, and a constrained Windows
-replacement executor. Their individual contracts and selected wrapper relationships are
-implemented. The orchestration edge that would claim authority, call the executor, and
-finalize the capability is missing.
+A designated operator can approve one proposed UTF-8 replacement of a registered
+disposable NTFS file. The command obtains fresh user-verified authorization, then
+uses the existing reservation, claim and Windows replacement mechanisms. A post-write
+reader independently opens the registered target. The evidence attributes observations
+to their source and can leave a spent claim unresolved.
 
 ```mermaid
 flowchart LR
-    subgraph Contracts["Pure effect and binding contracts — implemented"]
-        E["AuthorizedContentEffect\nexact pre/post digests + target ID"]
-        R["MediatedClientRequest\nrequest + connection identity"]
-        L["MediatedPlanLinkage\ndecision ↔ effect ↔ request"]
-        E --> R
-        R --> L
-    end
-
-    subgraph Reservation["Request reservation — implemented SQLite store"]
-        RS["RequestReservationStore\nreserved → issuing → authorized\nor reserved → denied"]
-        MI["mediated_issue_capability\none-shot issuance gate"]
-        MC["mediated_claim_capability\nrequires authorized reservation"]
-    end
-
-    subgraph Capability["Human authorization / capability — implemented"]
-        IC["issue_capability"]
-        PC["claim_capability\nledger lookup + binding checks"]
-        CC["CapabilityClaimStore\nissued → claimed → completed|failed"]
-    end
-
-    subgraph Executor["Constrained mutator — implemented, disconnected"]
-        XR["execute_replacement\nWindows + NTFS + one ReplaceFileW"]
-    end
-
-    L -. "binding contract" .-> MI
-    RS -. "one-shot gate" .-> MI
-    MI -. "delegates after gate" .-> IC
-    RS -. "authorized reservation" .-> MC
-    L -. "binding contract" .-> MC
-    MC -. "delegates after reservation checks" .-> PC
-    PC -. "atomic ownership transition" .-> CC
-    CC -. "MISSING orchestration:\nno current caller binds a winning claim\nto executor invocation + finalization" .-> XR
+    A[Operator preview] --> B[Verified WebAuthn receipt]
+    B --> C[Reserved one-use issuance]
+    C --> D[Evidenced atomic claim]
+    D --> E[Windows replacement]
+    E --> F[Independent target reading]
+    F --> G[Determinate lifecycle or unresolved claim]
+    G --> H[Joined evidence summary]
 ```
-
-All cross-subsystem edges are dashed deliberately. They are contract or wrapper
-relationships, not a current continuously wired runtime.
 
 ## Foundation Responsibilities
 
@@ -94,22 +65,15 @@ subject to reservation policy.
 with strict preconditions and post-verification. It imports no authority or store module.
 See [Constrained Replacement Sequence](constrained_replacement_sequence.md).
 
-## Missing Orchestration Edge
+## Operator orchestration
 
-No current module performs this complete sequence:
-
-```text
-receive mediated request
-→ reserve and authorize it
-→ atomically claim capability
-→ invoke execute_replacement with the exact claimed effect/bytes
-→ finalize capability completed|failed
-→ append one joined execution evidence record
-```
-
-Repository verification found no runtime call site outside the defining modules for
-`execute_replacement`, `mediated_issue_capability`, or `mediated_claim_capability`. Tests
-also enforce that current runtime modules do not import the executor modules.
+`triage_core/operator_replacement.py` owns the claim-and-dispatch sequence. The
+private profile supplies a frozen target registry, a fail-fast lock and a restart
+marker. The executor and observation records are written separately before any
+terminal decision. A summary joins the records and the actual capability state.
+The [outcome table](../change/adr/ADR-CR-154-operator-mediated-replacement.md) and
+[read-only recovery procedure](../operations/operator-replacement-pilot.md) cover
+partial failures, retained backups and ambiguous results.
 
 ## Authority Separation
 
@@ -137,7 +101,7 @@ also enforce that current runtime modules do not import the executor modules.
 
 ## Non-Claims
 
-- No claim of an end-to-end mediated runtime.
+- The integrated claim covers the operator command and its documented operating profile.
 - No claim that `tc run` uses any mediated foundation.
 - No claim that an authorized reservation automatically claims a capability.
 - No claim that a claimed capability automatically invokes or finalizes an executor.

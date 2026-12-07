@@ -397,6 +397,31 @@ class DeclaredInvocationContext:
 
 
 @dataclass(frozen=True)
+class LocalOperatorContext:
+    """Local pilot correlation bound to the operator-reviewed execution profile."""
+
+    profile_digest: str
+    session_nonce: str
+    client_request_id: str
+
+    def __post_init__(self) -> None:
+        _check_digest(self.profile_digest)
+        _check_identifier(self.session_nonce, INVALID_BROKER_BINDING)
+        _check_identifier(self.client_request_id, INVALID_CLIENT_REQUEST_ID)
+
+    def as_canonical_dict(self) -> dict[str, str]:
+        return {
+            "schema": "triagecore.local_operator_context.v1",
+            "profile_digest": self.profile_digest,
+            "session_nonce": self.session_nonce,
+            "client_request_id": self.client_request_id,
+        }
+
+    def declared_context_digest(self) -> str:
+        return _digest_of(self.as_canonical_dict())
+
+
+@dataclass(frozen=True)
 class AuthorizedContentEffect:
     """One exact single-file content transition.
 
@@ -695,7 +720,7 @@ def verify_proposed_bytes(
 
 def build_authorized_effect(
     descriptor: MediatedFileDescriptor,
-    declared_context: DeclaredInvocationContext,
+    declared_context: DeclaredInvocationContext | LocalOperatorContext,
     *,
     expected_pre_digest: str,
     proposed_bytes: bytes,
@@ -711,7 +736,9 @@ def build_authorized_effect(
     """
     if not isinstance(descriptor, MediatedFileDescriptor):
         raise MediatedValidationError(INVALID_FILE_DESCRIPTOR)
-    if not isinstance(declared_context, DeclaredInvocationContext):
+    if isinstance(declared_context, LocalOperatorContext) and declared_context.session_nonce != broker_connection_id:
+        raise MediatedValidationError(INVALID_BROKER_BINDING)
+    if not isinstance(declared_context, (DeclaredInvocationContext, LocalOperatorContext)):
         raise MediatedValidationError(INVALID_DECLARED_CONTEXT)
     _check_identifier(client_request_id, INVALID_CLIENT_REQUEST_ID)
     if declared_context.client_request_id != client_request_id:
@@ -734,7 +761,7 @@ def build_authorized_effect(
 
 def validate_replacement_proposal(
     descriptor: MediatedFileDescriptor,
-    declared_context: DeclaredInvocationContext,
+    declared_context: DeclaredInvocationContext | LocalOperatorContext,
     *,
     expected_pre_digest: str,
     proposed_bytes: bytes,

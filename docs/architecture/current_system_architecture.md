@@ -2,7 +2,7 @@
 
 ## Status and Verification Basis
 
-**Level 1 — current system architecture.** Verified against local `main` at
+**Level 1 — current system architecture.** CR-154 updates the operator replacement path against the December 6 baseline `cd6bdc9`. The remainder retains its earlier verification pin. Verified against local `main` at
 `d3462a578b8bdf15d012a8aa1d4e1962520e7c3f` on 2026-08-12, replacing the prior
 `1c2d6242` pin of 2026-08-01. `main` advanced 86 commits in that interval; most
 of that work was governance, change-record, and documentation activity that does
@@ -35,9 +35,10 @@ mutation, merge, or standing authority.
 
 TriageCore currently provides an integrated CLI-to-governed-run path, local evidence and
 review projections, Workspace Unifier state and static exports, a read/observability
-TriageDesk adapter, and separate human-authorization primitives. The mediated effect,
-reservation, capability-claim, and constrained replacement components are implemented on
-`main`, but no current runtime module composes them into one end-to-end execution path.
+TriageDesk adapter, and request-bound human authorization. CR-154 introduces one operator
+entry point, `tc mediated replace`, for a registered disposable Windows/NTFS target.
+It composes the effect, reservation, claim, replacement and observed result. The
+[operator runbook](../operations/operator-replacement-pilot.md) defines its operating profile.
 
 ## Integration Status
 
@@ -52,9 +53,9 @@ reservation, capability-claim, and constrained replacement components are implem
 | Workspace Unifier | Current subsystem | Local YAML views, explicit mutations, static dashboard, handoff, and evaluator-input exports |
 | TriageDesk adapter | Current review/observability surface | Reads diagnostics, ledger projections, context plans, and packet previews; no action/executor bridge |
 | TriageDesk action/executor bridge | Future and disconnected | Not implemented. A later separately governed bridge could translate explicit operator actions into mediated execution requests; it would have no independent approval authority. |
-| Human authorization + capability lifecycle | Implemented separate lane | WebAuthn-backed receipts, issuance evidence, atomic SQLite claiming, and terminal state; not consumed by `tc run` |
-| Mediated effect + request reservation | Implemented but disconnected | Pure effect/request/linkage contracts and an atomic reservation store with gated authorization wrappers |
-| Constrained replacement executor | Implemented but disconnected | Windows/NTFS single-file `ReplaceFileW` executor; no runtime module calls it |
+| Human authorization + capability lifecycle | Operator pilot | WebAuthn-backed receipts, issuance evidence, atomic SQLite claiming, and terminal state; not consumed by `tc run` |
+| Mediated effect + request reservation | Operator pilot | Effect/request/linkage contracts and one-shot reservation consumed by the replacement command |
+| Constrained replacement executor | Operator pilot | A successful evidenced claim in `operator_replacement` gates a single dispatch |
 | Meta-harness, bounded agents, independent evaluator | Conceptual or externally operated | TriageCore emits static artifacts; delivery, execution, and evaluator result production stay external |
 
 ## Authority and Persistence
@@ -83,8 +84,9 @@ reservation, capability-claim, and constrained replacement components are implem
    state transition.
 5. Static handoff and evaluator-input exports do not prove delivery, execution, or result
    production.
-6. The mediated components have contract relationships, not a current continuous
-   orchestration edge.
+6. The replacement command requires direct user-verified approval. Its same-process observer,
+   executor report and SQLite lifecycle are recorded separately. Agent and TriageDesk
+   entry points have no integration with this pilot.
 
 ## Progressive Zoom
 

@@ -92,8 +92,8 @@ defines the replaceable, subordinate integration posture.
   authorization evidence and atomic capability state in a separate lane. See
   the [human authorization lifecycle](human_authorization_lifecycle.md).
 - **Effect definition and mediated execution:** exact-effect contracts,
-  reservation, capability binding, and constrained mutation foundations whose
-  orchestration edge remains disconnected. See
+  reservation, capability binding, and constrained mutation in the operator-only
+  Windows replacement pilot. See
   [mediated execution foundations](mediated_execution_foundations.md).
 - **Evidence, observability, and review:** durable events, projections, and
   traceable review artifacts. See
@@ -117,7 +117,7 @@ distinctions:
 | Current and integrated | Governed `tc run` path, local evidence, and review projections | Route selection, execution, and evidence are staged; this is not an end-to-end authorization pipeline |
 | Current but optional | Bounded Qwen Cloud route for external-safe packets | Disabled, unavailable, or ineligible routes terminate without implicit cloud authority |
 | Implemented separate lane | Human authorization receipts and atomic capability lifecycle | Not consumed by current `tc run` |
-| Implemented but disconnected | Mediated effects, request reservation, capability binding, and constrained replacement | No current orchestration edge composes authority, claiming, execution, finalization, and joined evidence |
+| Operator-only pilot | Request-bound mediated replacement of one registered Windows/NTFS file | A separate human command owns dispatch, observation and evidence |
 | Future and disconnected | TriageDesk action/executor bridge and other separately governed execution links | Documentation or design direction grants no implementation authority |
 | Conceptual or external | Meta-harnesses, bounded agents, and independent evaluators | Static exports do not prove delivery, execution, evaluation, or result production |
 
@@ -137,8 +137,7 @@ TriageCore does not claim that:
 - its policy checks constitute a complete sandbox or containment system;
 - a signature, manifest, review verdict, or valid artifact proves approval,
   correctness, or safe execution;
-- authorization, capability claiming, mediated effects, and execution are
-  currently composed end to end;
+- agent tool actions inherit the operator pilot's authorization or run through it;
 - external compatibility grants an external runtime TriageCore authority;
 - a passing fixture, handoff, or evaluation certifies production safety; or
 - review metadata is universally blocking or equivalent to human authorization.

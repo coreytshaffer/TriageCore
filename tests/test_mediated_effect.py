@@ -987,3 +987,32 @@ def test_module_imports_no_io_or_authority_modules():
     ]
     for token in forbidden:
         assert token not in text, token
+
+
+def test_operator_context_binds_profile_nonce_and_request_without_openclaw_fields():
+    from dataclasses import replace
+
+    from triage_core.mediated_effect import LocalOperatorContext
+
+    ctx = LocalOperatorContext(CONFIG_DIGEST, BROKER_CONNECTION_ID, CLIENT_REQUEST_ID)
+    assert ctx.as_canonical_dict() == {
+        "schema": "triagecore.local_operator_context.v1",
+        "profile_digest": CONFIG_DIGEST,
+        "session_nonce": BROKER_CONNECTION_ID,
+        "client_request_id": CLIENT_REQUEST_ID,
+    }
+    assert len({item.declared_context_digest() for item in (
+        ctx, replace(ctx, profile_digest=OTHER_DIGEST),
+        replace(ctx, session_nonce="different"), replace(ctx, client_request_id="different"),
+    )}) == 4
+    args = {
+        "expected_pre_digest": PRE_DIGEST,
+        "expected_post_digest": CONTENT_DIGEST,
+        "proposed_bytes": CONTENT,
+        "broker_connection_id": BROKER_CONNECTION_ID,
+        "client_request_id": CLIENT_REQUEST_ID,
+    }
+    effect = build_authorized_effect(_descriptor(), ctx, **args)
+    assert effect.declared_context_digest == ctx.declared_context_digest()
+    with pytest.raises(MediatedValidationError, match="invalid_broker_binding"):
+        build_authorized_effect(_descriptor(), replace(ctx, session_nonce="other"), **args)
