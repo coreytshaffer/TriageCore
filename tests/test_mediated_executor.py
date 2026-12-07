@@ -22,6 +22,7 @@ evidence, not genuine-filesystem evidence.
 
 from __future__ import annotations
 
+import ast
 import ctypes
 import hashlib
 import json
@@ -30,6 +31,8 @@ import subprocess
 import sys
 import threading
 import uuid
+from importlib.util import resolve_name
+from pathlib import Path
 
 import pytest
 
@@ -797,16 +800,101 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PRODUCTION = os.path.join(REPO_ROOT, "triage_core")
 
 
-def test_t31_no_runtime_module_imports_either_executor_module():
-    offenders = []
-    for name in sorted(os.listdir(PRODUCTION)):
-        if not name.endswith(".py") or name.startswith("mediated_executor"):
+def _mediation_violations(source: str, module: str) -> list[str]:
+    """Check repository import/call topology, including aliases and gated loaders."""
+    core = "triage_core.mediated_executor"
+    native = "triage_core.mediated_executor_win32"
+    profile_reads = {
+        f"{core}.MediatedTargetRegistry", f"{core}.TrustedTargetEntry",
+        f"{core}.build_target_registry", f"{native}.Win32AdapterError",
+        f"{native}.capture_security", f"{native}.process_default_owner_sid",
+    }
+    aliases = {}
+    names = []
+    failures = []
+    tree = ast.parse(source)
+    package = module.rpartition(".")[0]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for item in node.names:
+                root = item.name.split(".")[0]
+                aliases[item.asname or root] = item.name if item.asname else root
+                names.append(item.name)
+        elif isinstance(node, ast.ImportFrom):
+            prefix = "." * node.level + (node.module or "")
+            origin = resolve_name(prefix, package) if node.level else prefix
+            for item in node.names:
+                full = f"{origin}.{item.name}"
+                aliases[item.asname or item.name] = full
+                names.append(full)
+
+    def qualified(expr):
+        if isinstance(expr, ast.Name):
+            return aliases.get(expr.id, expr.id)
+        if isinstance(expr, ast.Attribute):
+            return f"{qualified(expr.value)}.{expr.attr}"
+        return ""
+
+    literals = {
+        node.targets[0].id: node.value.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign) and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    }
+    for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+        name = qualified(call.func)
+        if name in {"triage_core.authz.claim_capability", "triage_core.authz.consume_capability"}:
+            failures.append(name)
+        if name in {"importlib.import_module", "__import__"} and call.args:
+            arg = call.args[0]
+            target = arg.value if isinstance(arg, ast.Constant) else literals.get(getattr(arg, "id", ""))
+            if isinstance(target, str):
+                names.append(resolve_name(target, package) if target.startswith(".") else target)
+
+    pilot = "triage_core.operator_replacement"
+    for name in names:
+        if name == pilot or name.startswith(pilot + "."):
+            if module != "triage_core.tc_cli" or name != pilot + ".run_replacement":
+                failures.append(name)
             continue
-        with open(os.path.join(PRODUCTION, name), "r", encoding="utf-8") as handle:
-            source = handle.read()
-        if "mediated_executor" in source:
-            offenders.append(name)
-    assert offenders == []
+        if name == core or name.startswith(core + "."):
+            if module == "triage_core.operator_replacement":
+                continue
+        elif name == native or name.startswith(native + "."):
+            if module == core and name == native:
+                continue
+        else:
+            continue
+        if module == "triage_core.operator_pilot_profile" and name in profile_reads:
+            continue
+        failures.append(name)
+    return failures
+
+
+def test_t31_only_reviewed_runtime_paths_access_mediation():
+    offenders = {}
+    for path in Path(PRODUCTION).rglob("*.py"):
+        module = ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
+        found = _mediation_violations(path.read_text(encoding="utf-8-sig"), module)
+        if found:
+            offenders[module] = found
+    assert offenders == {}
+
+
+@pytest.mark.parametrize("source", [
+    "from .. import mediated_executor as writer",
+    "from ..authz import consume_capability as use\nuse()",
+    "from .. import authz as authority\nauthority.claim_capability()",
+    "from importlib import import_module as load\nload('triage_core.mediated_executor_win32')",
+    "from ..mediated_executor_win32 import replace_file",
+    "from ..operator_replacement import _after_claim as finish",
+    "from .. import operator_replacement as pilot",
+    "from ..operator_replacement import execute_replacement as writer",
+
+])
+def test_boundary_flags_nested_aliases_and_native_dispatch(source):
+    assert _mediation_violations(source, "triage_core.routing.other")
 
 
 def test_t31_core_has_no_module_scope_ctypes_msvcrt_or_helper_import():

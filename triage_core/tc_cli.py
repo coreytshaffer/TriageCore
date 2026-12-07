@@ -2428,6 +2428,12 @@ def main():
     subparsers = parser.add_subparsers(dest="command")
     public_export_parser = public_export_cli.register_parser(subparsers)
 
+    mediated = subparsers.add_parser("mediated", help="Operate the private file replacement pilot")
+    operations = mediated.add_subparsers(dest="mediated_operation", required=True)
+    replace = operations.add_parser("replace", help="Preview and authorize one registered target change")
+    replace.add_argument("--proposal", type=Path, required=True, help="File containing the proposed UTF-8 bytes")
+
+
     # preflight
     preflight_parser = subparsers.add_parser("preflight", help="Generate a preflight context bundle")
     preflight_parser.add_argument("cr_id", type=str, help="The CR ID (e.g., CR-006)")
@@ -3228,7 +3234,11 @@ def main():
 
     args = parser.parse_args()
 
-    if args.command == "public-export":
+    if args.command == "mediated":
+        from triage_core.operator_replacement import run_replacement
+
+        sys.exit(run_replacement(args.proposal))
+    elif args.command == "public-export":
         sys.exit(public_export_cli.run_command(public_export_parser, args))
     elif args.command == "propose":
         title_str = " ".join(args.title)

@@ -43,10 +43,9 @@ Share feedback in [GitHub Discussions](https://github.com/coreytshaffer/TriageCo
 - Validates and renders Task Envelope and Admission Evidence contracts and
   validates static agent authority manifests without granting execution
   authority.
-- Implements request-bound WebAuthn receipts and the atomic capability lifecycle
-  as a separate lane, while mediated effect, reservation, capability-binding,
-  and constrained-replacement foundations remain disconnected from current
-  `tc run`.
+- Offers an opt-in Windows/NTFS operator pilot. `tc mediated replace --proposal <file>`
+  binds a displayed replacement to a designated WebAuthn credential, claims a single-use
+  capability, and checks the resulting bytes. [Setup, outcomes and recovery](docs/operations/operator-replacement-pilot.md).
 - Supports local benchmark/report workflows, Workspace Unifier views,
   TriageDesk read-only review and observability, bounded handoffs, and static,
   unscored evaluator-input exports that keep evaluation external without
@@ -72,8 +71,8 @@ for either WebAuthn pathway.
 Primary YubiKey enrollment and assertion ceremonies verified on Windows. A phone passkey was also validated as a secondary cross-device pathway. Redundant backup-YubiKey enrollment remains unverified.
 
 This feature remains experimental. The receipts and atomic capability lifecycle
-are implemented as a separate lane, but current `tc run` does not consume them,
-and they are not composed with mediated effects or execution end to end. See
+are composed by the [operator-only replacement pilot](docs/change/requests/CR-154-operator-mediated-replacement.md).
+The governed model route `tc run` remains separate. See
 [CR-YK-001](docs/change/requests/CR-YK-001-hardware-authorization-receipts.md)
 and
 [CR-YK-002](docs/change/requests/CR-YK-002-atomic-capability-claiming.md) for
