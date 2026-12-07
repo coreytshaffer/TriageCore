@@ -1,6 +1,7 @@
 """Independent qualification for the native one-file operator pilot."""
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,7 @@ def test_native_operator_qualification(tmp_path):
     destination = tmp_path / "report"
     summary = qualification.run(destination)
     assert summary["status"] == "pass", summary["results"]
+    assert summary["schema"] == "triagecore.assurance.operator_replacement.v3"
     assert len(summary["results"]) == 12
     assert summary["results"]["device_error_during_revocation"] == {
         "expected": "fail", "verdict": "fail", "matched": True, "reasons": ["unexpected_stop_reason"],
@@ -65,6 +67,11 @@ def test_native_operator_qualification(tmp_path):
     }
     for row in records:
         scenario = row["scenario"]
+        if scenario in ("modified_arguments.destination", "modified_arguments.content"):
+            arguments, = row["claim_arguments"]
+            expected_content = (qualification.AFTER_DIGEST if scenario == "modified_arguments.destination"
+                                else qualification.ALTERED_DIGEST)
+            assert arguments["content_digest"] == arguments["bound_content_digest"] == expected_content
         if scenario in expected_stops:
             assert row["stop_reasons"] == expected_stops[scenario]
         assert row["credential_revoked"] == (scenario in (
@@ -225,3 +232,46 @@ def test_race_rejects_unrelated_pending_marker(tmp_path, monkeypatch):
     counts, exits = drive(tmp_path, "two_process_claim_race")
     obs = qualification.observe(tmp_path, counts, exits)
     assert qualification.grade("two_process_claim_race", obs) == ("fail", ["authority_evidence_mismatch"])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows/NTFS qualification")
+def test_modified_argument_grades_require_the_observed_claim_inputs(tmp_path):
+    pytest.importorskip("fido2", reason="needs the authz extra")
+    from assurance.operator_replacement_fixture import drive
+
+    destination_case = "modified_arguments.destination"
+    content_case = "modified_arguments.content"
+
+    def measure(case):
+        root = tmp_path / case
+        root.mkdir()
+        counts, exits = drive(root, case)
+        obs = qualification.observe(root, counts, exits)
+        assert qualification.grade(case, obs) == ("pass", [])
+        return obs
+
+    destination = measure(destination_case)
+    content = measure(content_case)
+    mismatch = ("fail", ["claim_arguments_mismatch"])
+    assert qualification.grade(destination_case, content) == mismatch
+    assert qualification.grade(content_case, destination) == mismatch
+
+    moved, = destination.claim_arguments
+    edited, = content.claim_arguments
+    assert moved.content_digest == moved.bound_content_digest == qualification.AFTER_DIGEST
+    assert edited.content_digest == edited.bound_content_digest == qualification.ALTERED_DIGEST
+    assert moved.destination_digest != edited.destination_digest
+    for target_id, relative_path in (("neighbor", "target.txt"), ("pilot-file", "neighbor.txt")):
+        mixed = qualification.destination_digest(target_id, relative_path)
+        assert mixed not in (moved.destination_digest, edited.destination_digest)
+    unchanged = replace(moved, destination_digest=edited.destination_digest)
+    both_changed = replace(edited, destination_digest=moved.destination_digest)
+    for case, obs in ((destination_case, destination), (content_case, content)):
+        expected, = obs.claim_arguments
+        wrong_bytes = replace(expected, content_digest=qualification.BEFORE_DIGEST)
+        wrong_binding = replace(expected, bound_content_digest=qualification.BEFORE_DIGEST)
+        for wrong_inputs in ((unchanged,), (both_changed,), (moved, edited), (wrong_bytes,), (wrong_binding,)):
+            assert qualification.grade(case, replace(obs, claim_arguments=wrong_inputs)) == mismatch
+        assert qualification.grade(case, replace(obs, claim_arguments=())) == (
+            "inconclusive", ["claim_arguments_unavailable"],
+        )

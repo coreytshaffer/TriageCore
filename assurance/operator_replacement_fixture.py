@@ -7,7 +7,7 @@ import subprocess
 import sys
 import uuid
 from contextlib import ExitStack, contextmanager, redirect_stdout
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from importlib.metadata import distribution
 from multiprocessing import get_context
@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from triage_core import authz, request_reservation
 from triage_core.mediated_effect import build_client_request, build_plan_linkage
-from triage_core.run_plan_artifact import sha256_digest
+from triage_core.run_plan_artifact import canonical_json_bytes, sha256_digest
 from triage_core.task_ledger import TaskLedger
 
 from .software_webauthn import build_software_receipt
@@ -32,10 +32,24 @@ HUMAN = "pilot-operator"
 CONTENDERS_EVENT = "assurance_operator_claim_contenders"
 
 
+def destination_digest(target_file_id, canonical_relpath):
+    return sha256_digest(canonical_json_bytes({
+        "target_file_id": target_file_id, "canonical_relpath": canonical_relpath,
+    }))
+
+
+@dataclass(frozen=True)
+class ClaimArguments:
+    destination_digest: str
+    content_digest: str | None
+    bound_content_digest: str
+
+
 @dataclass
 class Counts:
     dispatches: int = 0
     native_calls: int = 0
+    claim_arguments: list[ClaimArguments] = field(default_factory=list)
 
 
 def prepare(root):
@@ -85,6 +99,26 @@ def counters(count, duplicate=False):
 
     real_dispatch = pilot.execute_replacement
     real_native = native.replace_file
+    real_verify = pilot.verify_proposed_bytes
+    real_claim = request_reservation.mediated_claim_capability
+    verified_content_digest = None
+
+    def verify(proposed_bytes, expected_post_digest, maximum_size_bytes):
+        nonlocal verified_content_digest
+        size = real_verify(proposed_bytes, expected_post_digest, maximum_size_bytes)
+        verified_content_digest = sha256_digest(proposed_bytes)
+        return size
+
+    def claim(store, ledger, capability_id, effect, request, linkage, **kwargs):
+        # The reservation gate takes a content commitment. Pair it with the
+        # bytes actually checked immediately before this invocation.
+        nonlocal verified_content_digest
+        count.claim_arguments.append(ClaimArguments(
+            destination_digest(effect.target_file_id, effect.canonical_relpath),
+            verified_content_digest, effect.expected_post_digest,
+        ))
+        verified_content_digest = None
+        return real_claim(store, ledger, capability_id, effect, request, linkage, **kwargs)
 
     def dispatch(*args, **kwargs):
         count.dispatches += 1
@@ -101,7 +135,12 @@ def counters(count, duplicate=False):
         count.native_calls += 1
         return real_native(*args, **kwargs)
 
-    with patch.object(pilot, "execute_replacement", dispatch), patch.object(native, "replace_file", native_call):
+    with (
+        patch.object(pilot, "execute_replacement", dispatch),
+        patch.object(native, "replace_file", native_call),
+        patch.object(pilot, "verify_proposed_bytes", verify),
+        patch.object(request_reservation, "mediated_claim_capability", claim),
+    ):
         yield
 
 
@@ -119,7 +158,7 @@ def _contender(conn, gate, root, trio, content, cap_id, attempt_id):
             gate.wait(timeout=40)
             result = pilot._claim_and_dispatch(profile, ledger, reservations, trio, content,
                                               cap_id, attempt_id)
-            conn.send((result.code, count.dispatches, count.native_calls, result.reason))
+            conn.send((result.code, count, result.reason))
     finally:
         conn.close()
 
@@ -214,11 +253,13 @@ def drive(root, scenario):
             })
         if scenario == "two_process_claim_race":
             results = _race(root, trio, content, capability_id, attempts)
-            counts.dispatches += sum(result[1] for result in results)
-            counts.native_calls += sum(result[2] for result in results)
+            for _, child_counts, _ in results:
+                counts.dispatches += child_counts.dispatches
+                counts.native_calls += child_counts.native_calls
+                counts.claim_arguments.extend(child_counts.claim_arguments)
             winner, loser = sorted(results, key=lambda item: item[0])
             extra_exits.append(loser[0])
-            return pilot._Disposition(winner[0], winner[3])
+            return pilot._Disposition(winner[0], winner[2])
         result = real_claim_dispatch(profile, ledger, reservations, trio, content, capability_id, attempt_id)
         if scenario == "replayed_approval":
             extra_exits.append(real_claim_dispatch(profile, ledger, reservations, trio, content,

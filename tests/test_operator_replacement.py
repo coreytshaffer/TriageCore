@@ -250,14 +250,43 @@ def test_initial_registry_requires_valid_enrollment_document(trial, capsys, fiel
     assert (trial.receipts, trial.dispatches) == (0, 0)
 
 
-def test_invalid_registry_after_issuance_prevents_claim(trial, monkeypatch):
+@pytest.mark.parametrize("revocation", [
+    {"revoked_at": "2026-12-06T00:00:00+00:00"},
+    {"revoked": False, "revoked_at": "2026-12-06T00:00:00+00:00"},
+    {"revoked": True, "revoked_at": ""},
+    {"revoked_at": ""},
+    {"revoked": False},
+], ids=["missing-flag-with-timestamp", "active-with-timestamp", "revoked-without-time",
+        "missing-flag", "missing-time-field"])
+def test_initial_registry_requires_unambiguous_revocation(trial, capsys, revocation):
+    state_dir = trial.profile.state_dir
+    registry = Path(authz.CredentialStore(str(state_dir)).path)
+    document = json.loads(registry.read_bytes())
+    entry = document["credentials"][0]
+    del entry["revoked"], entry["revoked_at"]
+    entry.update(revocation)
+    registry.write_text(json.dumps(document), encoding="utf-8")
+
+    trial.approved = False
+    assert pilot.run_replacement(trial.path) == 1
+    assert capsys.readouterr().out.strip() == "stopped (credential_registry_unavailable)"
+    assert not Path(pilot.request_reservation.default_db_path(str(state_dir))).exists()
+    assert not trial.profile.pending() and not events(trial)
+    assert (trial.receipts, trial.dispatches) == (0, 0)
+
+
+@pytest.mark.parametrize("invalidity", ["schema", "contradictory_revocation"])
+def test_invalid_registry_after_issuance_prevents_claim(trial, monkeypatch, invalidity):
     issue = authz.issue_capability
     registry = Path(authz.CredentialStore(str(trial.profile.state_dir)).path)
 
     def change_registry(*args, **kwargs):
         result = issue(*args, **kwargs)
         document = json.loads(registry.read_bytes())
-        document["schema"] = "unknown"
+        if invalidity == "schema":
+            document["schema"] = "unknown"
+        else:
+            document["credentials"][0]["revoked_at"] = "2026-12-06T00:00:00+00:00"
         registry.write_text(json.dumps(document), encoding="utf-8")
         return result
 
@@ -640,3 +669,62 @@ def test_cleanup_failure_reports_one_final_status_and_preserves_terminal(
         assert summary[key] == failure[key]
     assert claim_state(trial) == terminal and trial.profile.pending()
     assert pilot.run_replacement(trial.path) == 3 and trial.dispatches == 1
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["nonhex_aaguid", "short_aaguid", "empty_cose", "bad_base64", "missing_coordinate",
+     "wrong_key_type", "wrong_curve", "invalid_point"],
+)
+def test_unusable_selected_key_stops_before_preview_and_reservation(trial, monkeypatch, capsys, damage):
+    from fido2 import cbor
+
+    state = trial.profile.state_dir
+    registry = Path(authz.CredentialStore(str(state)).path)
+    document = json.loads(registry.read_bytes())
+    record = document["credentials"][0]
+    if damage == "nonhex_aaguid":
+        record["aaguid"] = "zz" * 16
+    elif damage == "short_aaguid":
+        record["aaguid"] = "00" * 15
+    elif damage == "empty_cose":
+        record["public_key_cose"] = ""
+    elif damage == "bad_base64":
+        record["public_key_cose"] += "!!!!"
+    else:
+        key = cbor.decode(authz.b64url_decode(record["public_key_cose"]))
+        if damage == "missing_coordinate":
+            del key[-2]
+        elif damage == "wrong_key_type":
+            key[1] = 3
+        elif damage == "wrong_curve":
+            key[-1] = 2
+        elif damage == "invalid_point":
+            key[-2] = key[-3] = bytes(32)
+        record["public_key_cose"] = authz.b64url_encode(cbor.encode(key))
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setattr(pilot, "_confirm_preview", lambda *args: pytest.fail("unexpected preview"))
+
+    assert pilot.run_replacement(trial.path) == 1
+    assert capsys.readouterr().out.strip() == "stopped (credential_registry_unavailable)"
+    assert not Path(pilot.request_reservation.default_db_path(str(state))).exists()
+    assert not trial.profile.pending() and not events(trial)
+    assert (trial.receipts, trial.dispatches) == (0, 0)
+
+
+def test_selected_key_damaged_after_issuance_retains_pending_attempt(trial, monkeypatch):
+    registry = Path(authz.CredentialStore(str(trial.profile.state_dir)).path)
+    issue = authz.issue_capability
+
+    def issue_then_damage(*args, **kwargs):
+        result = issue(*args, **kwargs)
+        document = json.loads(registry.read_bytes())
+        document["credentials"][0]["public_key_cose"] = ""
+        registry.write_text(json.dumps(document), encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(authz, "issue_capability", issue_then_damage)
+    assert pilot.run_replacement(trial.path) == 3
+    assert _reservation_state(trial) == "authorized"
+    assert trial.profile.pending() and trial.dispatches == 0
+    assert not any(row["event_type"] == authz.EVENT_CAPABILITY_CLAIMED for row in events(trial))

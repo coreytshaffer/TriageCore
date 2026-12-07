@@ -123,6 +123,7 @@ def _selected(profile):
         or matches[0].rp_id != authz.RP_ID
     ):
         raise _Refusal("credential_not_granted")
+    fido2_adapter.validate_execution_credential(matches[0])
     return matches[0], store
 
 

@@ -38,7 +38,7 @@ Read the complete escaped before-and-after text, line endings, byte counts, targ
 | 2 | Invalid CLI syntax | Consult `tc mediated replace --help`. |
 | 3 | Reconciliation or cleanup attention | Stop using this fixture and follow the investigation below. |
 
-Two setup failures occur before reservation. For `profile_evidence_unsafe`, check the target name, target ID and approver ID for values the ledger privacy rules reject, such as phone-number patterns. For `credential_registry_unavailable`, check the enrollment file’s readability and JSON format against the registry written by the enrollment command.
+Two setup failures occur before reservation. For `profile_evidence_unsafe`, check the target name, target ID and approver ID for values the ledger privacy rules reject, such as phone-number patterns. For `credential_registry_unavailable`, check that the file is readable and matches the enrollment format. Check the revocation flag and timestamp together, and verify that the designated enrollment contains a valid AAGUID and the ES256 public key produced by the enrollment command. Use the authoritative enrollment record when correcting damaged data.
 
 ## Read-only investigation
 

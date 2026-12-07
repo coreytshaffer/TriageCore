@@ -953,6 +953,13 @@ class CredentialStore:
                     expected = bool if name == "revoked" else str
                     if not isinstance(value, expected):
                         raise AuthzError("invalid enrollment field type")
+                # The v2 writer persists both fields together. Strict readers must
+                # not infer an active key from an incomplete revocation record.
+                if (
+                    "revoked_at" not in entry
+                    or entry.get("revoked") is not bool(entry["revoked_at"])
+                ):
+                    raise AuthzError("inconsistent enrollment revocation state")
         return [EnrolledCredential(**item) for item in raw.get("credentials", [])]
 
     def save(self, credentials: List[EnrolledCredential]) -> None:

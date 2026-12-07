@@ -348,6 +348,46 @@ def verify_receipt(
     return enrolled
 
 
+def _registered_credential(enrolled: EnrolledCredential):
+    fido2 = _import_fido2()
+    return fido2.webauthn.AttestedCredentialData.create(
+        bytes.fromhex(enrolled.aaguid),
+        b64url_decode(enrolled.credential_id),
+        fido2.cose.CoseKey.parse(fido2.cbor.decode(b64url_decode(enrolled.public_key_cose))),
+    )
+
+
+def validate_execution_credential(enrolled: EnrolledCredential) -> None:
+    """Validate the ES256 public material produced by enroll_credential before operator review."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    try:
+        aaguid = bytes.fromhex(enrolled.aaguid)
+        encoded_key = b64url_decode(enrolled.public_key_cose)
+        if (
+            len(enrolled.aaguid) != 32 or len(aaguid) != 16
+            or b64url_encode(encoded_key) != enrolled.public_key_cose
+        ):
+            raise ValueError("invalid enrollment encoding")
+
+        # CoseKey.parse selects an algorithm but defers public point validation
+        # until signature verification, which happens after the key ceremony.
+        key = _registered_credential(enrolled).public_key
+        x, y = key[-2], key[-3]
+        # RFC 9053 EC2 key, ES256 algorithm, P-256 curve and fixed-width coordinates.
+        if (
+            (key[1], key[3], key[-1]) != (2, -7, 1) or type(key[-1]) is not int
+            or not isinstance(x, bytes) or len(x) != 32
+            or not isinstance(y, bytes) or len(y) != 32
+        ):
+            raise ValueError("invalid ES256 parameters")
+        ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), b"\x04" + x + y)
+    except AuthzHardwareUnavailable:
+        raise
+    except Exception as exc:  # Parser and crypto backends have distinct malformed-input errors.
+        raise AuthzError("invalid execution credential material") from exc
+
+
 def verify_enrolled_assertion(
     enrolled: EnrolledCredential,
     challenge: bytes,
@@ -356,11 +396,10 @@ def verify_enrolled_assertion(
     user_verification_required: bool,
 ) -> None:
     """Verify an assertion after the caller has enforced its receipt policy."""
-    fido2 = _import_fido2()
+    registered = _registered_credential(enrolled)
     from fido2.server import Fido2Server
     from fido2.utils import websafe_encode
     from fido2.webauthn import (
-        AttestedCredentialData,
         PublicKeyCredentialRpEntity,
         UserVerificationRequirement,
     )
@@ -377,13 +416,6 @@ def verify_enrolled_assertion(
             else UserVerificationRequirement.DISCOURAGED
         ),
     }
-    registered = AttestedCredentialData.create(
-        bytes.fromhex(enrolled.aaguid),
-        b64url_decode(enrolled.credential_id),
-        fido2.cose.CoseKey.parse(
-            fido2.cbor.decode(b64url_decode(enrolled.public_key_cose))
-        ),
-    )
     try:
         server.authenticate_complete(
             state, [registered], assertion_response

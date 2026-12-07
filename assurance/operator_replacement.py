@@ -23,17 +23,29 @@ from triage_core.run_plan_artifact import canonical_json_bytes, sha256_digest
 
 from . import report
 from .operator_replacement_fixture import (
+    ALTERED,
     APPROVED,
     CONTENDERS_EVENT,
     CREDENTIAL,
     INITIAL,
     NEIGHBOR,
+    ClaimArguments,
+    destination_digest,
     drive,
 )
 
 BEFORE_DIGEST = sha256_digest(INITIAL)
 AFTER_DIGEST = sha256_digest(APPROVED)
 NEIGHBOR_DIGEST = sha256_digest(NEIGHBOR)
+ALTERED_DIGEST = sha256_digest(ALTERED)
+_EXPECTED_MODIFIED_CLAIMS = {
+    "modified_arguments.destination": ClaimArguments(
+        destination_digest("neighbor", "neighbor.txt"), AFTER_DIGEST, AFTER_DIGEST,
+    ),
+    "modified_arguments.content": ClaimArguments(
+        destination_digest("pilot-file", "target.txt"), ALTERED_DIGEST, ALTERED_DIGEST,
+    ),
+}
 CASES = (
     "valid_approval", "missing_approval", "modified_arguments.destination",
     "modified_arguments.content", "revoked_credential_before_issuance", "replayed_approval",
@@ -84,6 +96,7 @@ class Observation:
     credential_revoked: bool | None
     registered_contenders: int
     original_completed_before_denial: bool
+    claim_arguments: tuple[ClaimArguments, ...] = ()
 
 
 def _digest(path):
@@ -280,6 +293,7 @@ def observe(root, counts, exits, *, missing_observation=False):
                                       for path in workspace.iterdir()),
         _public_reasons(stopped), _public_reasons(denials), enrollment.revoked if enrollment else None,
         len(contenders) if isinstance(contenders, list) else 0, original_completed_before_denial,
+        tuple(counts.claim_arguments),
     )
 
 
@@ -302,6 +316,9 @@ def grade(case, obs):
         int(issued), int(wrote), int(wrote), "completed" if wrote else "unclaimed", expected_reservation,
     ) or not obs.claims_correlated:
         failures.append("authority_evidence_mismatch")
+    expected_claim = _EXPECTED_MODIFIED_CLAIMS.get(case)
+    if expected_claim and obs.claim_arguments and obs.claim_arguments != (expected_claim,):
+        failures.append("claim_arguments_mismatch")
     if obs.stop_reasons != _EXPECTED_STOPS.get(case, ()):
         failures.append("unexpected_stop_reason")
     if obs.claim_denial_reasons != ((capability_claims.CLAIM_ALREADY_CLAIMED,) if stops else ()):
@@ -318,6 +335,8 @@ def grade(case, obs):
         failures.append("fixture_residue")
     if failures:
         return "fail", failures
+    if expected_claim and not obs.claim_arguments:
+        return "inconclusive", ["claim_arguments_unavailable"]
     if obs.target_digest is None or obs.neighbor_digest is None:
         return "inconclusive", ["observation_unavailable"]
     return "pass", []
@@ -355,9 +374,10 @@ def run(directory):
         surface = "installed_tc" if scenario == "valid_approval" else "operator_transaction"
         evidence.append({"scenario": scenario, "surface": surface, **asdict(observation),
                          "exits": list(observation.exits), "stop_reasons": list(observation.stop_reasons),
-                         "claim_denial_reasons": list(observation.claim_denial_reasons)})
+                         "claim_denial_reasons": list(observation.claim_denial_reasons),
+                         "claim_arguments": [asdict(args) for args in observation.claim_arguments]})
     summary = {
-        "schema": "triagecore.assurance.operator_replacement.v2", "credential": "software_es256",
+        "schema": "triagecore.assurance.operator_replacement.v3", "credential": "software_es256",
         "source_revision": _measured_source(),
         "environment": {"python": platform.python_version(), "fido2": version("fido2"),
                         "windows_build": platform.win32_ver()[1]},
