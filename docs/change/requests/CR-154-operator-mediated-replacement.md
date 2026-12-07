@@ -2,7 +2,7 @@
 
 ## Decision and authority
 
-**Status** — Software implementation accepted and merged into `main`. The witnessed physical-key trial remains deferred. Release and closeout each require a separate operator decision.
+**Status** — Software implementation closed by operator authorization. The witnessed physical-key trial remains deferred. Release requires a separate operator decision.
 
 The operator chose one operator command, operator-supplied UTF-8 text for one
 registered disposable target, and documentation-only recovery of spent claims.
@@ -43,3 +43,16 @@ have the same Git tree. [Software acceptance](https://github.com/coreytshaffer/T
 
 - All nine PR checks passed. On Windows, Python 3.12 and 3.15 each passed all 111 mandatory pilot tests, and each software-signed assurance report matched all 12 expected outcomes. [PR CI](https://github.com/coreytshaffer/TriageCore/actions/runs/47761486915)
 - The post-merge run on `main` passed all six jobs scheduled for a push. The assurance and operator-qualification jobs run only on pull requests. [Main CI](https://github.com/coreytshaffer/TriageCore/actions/runs/47763380744)
+
+## Software closeout
+
+The operator authorized documentation-only closeout of the software
+implementation at `2f50d45` on December 6, 2026. At that revision, PR #238
+had recorded software acceptance and the implementation merge on `main`.
+All nine checks on PR #238 and all six post-merge jobs scheduled for a push
+passed. [PR #238](https://github.com/coreytshaffer/TriageCore/pull/238) · [Closeout baseline](https://github.com/coreytshaffer/TriageCore/commit/2f50d459992ce7e7ea492ab4a7a787cffceb44dd) · [PR CI](https://github.com/coreytshaffer/TriageCore/actions/runs/47764039576) · [Main CI](https://github.com/coreytshaffer/TriageCore/actions/runs/47765096383)
+
+The closeout grant covers recording the decision in this request and the
+unreleased change log and opening a draft PR. The witnessed physical-key
+trial remains deferred. Merge of the closeout PR and release each require a
+separate operator decision.
