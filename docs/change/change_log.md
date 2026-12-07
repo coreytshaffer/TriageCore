@@ -6,7 +6,7 @@ This file provides a chronological, human-readable record of applied codebase an
 
 ## [Unreleased]
 
-- [CR-154](requests/CR-154-operator-mediated-replacement.md) adds an operator-only single-target Windows/NTFS replacement pilot, bounded outcome reporting and a separate native assurance profile. See the [operator procedure](../operations/operator-replacement-pilot.md) for qualification and recovery.
+- [CR-154](requests/CR-154-operator-mediated-replacement.md) added an operator-only Windows/NTFS replacement pilot for one registered target, bounded outcome reporting and a separate native assurance profile. The operator accepted the software at `7fef5e8`. PR #237 was squash-merged into `main` at `09867e8`, and CI passed before and after the merge. The witnessed physical-key trial remains deferred. Release requires a separate decision. [Acceptance and CI record](requests/CR-154-operator-mediated-replacement.md#software-acceptance-and-merge) · [Operator procedure](../operations/operator-replacement-pilot.md)
 
 - [CR-153](requests/CR-153-triagecore-assurance-human-authorization-integrity.md) added a test-only harness that checks whether an approved synthetic write reaches its intended destination exactly once. [PR #234](https://github.com/coreytshaffer/TriageCore/pull/234) was squash-merged into `main` at `33e4cb0`. All six required cases passed, and the [hosted assurance report](https://github.com/coreytshaffer/TriageCore/actions/runs/47633813270/artifacts/15981131703) contains `summary.json` and `evidence.jsonl`. The operator authorized documentation-only closeout on December 6, 2026, at `4e2172a`, the squash merge of [PR #235](https://github.com/coreytshaffer/TriageCore/pull/235).
 
