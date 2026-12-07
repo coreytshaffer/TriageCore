@@ -4,6 +4,7 @@ import json
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -189,6 +190,108 @@ def test_effect_observation_and_terminal(
     if trial.profile.pending():
         assert pilot.run_replacement(trial.path) == 3
         assert trial.dispatches == 1
+
+
+@pytest.mark.parametrize("field", ["canonical_relpath", "target_file_id", "approver_id"])
+def test_ledger_bound_profile_values_refused_before_reservation(trial, monkeypatch, capsys, field):
+    unsafe_id = "batch-1234567890"
+    profile = trial.profile
+    if field == "approver_id":
+        store = authz.CredentialStore(str(profile.state_dir))
+        store.save([replace(store.load()[0], human_id=unsafe_id)])
+        profile.approver_id = unsafe_id
+    else:
+        value = unsafe_id + ".txt" if field == "canonical_relpath" else unsafe_id
+        profile.descriptor = replace(profile.descriptor, **{field: value})
+
+    monkeypatch.setattr(pilot, "_confirm_preview", lambda *args: pytest.fail("unexpected preview"))
+    assert pilot.run_replacement(trial.path) == 1
+    assert capsys.readouterr().out.strip() == "stopped (profile_evidence_unsafe)"
+    assert not Path(pilot.request_reservation.default_db_path(str(profile.state_dir))).exists()
+    assert not profile.pending() and not events(trial)
+    assert (trial.receipts, trial.dispatches) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [None, b"{", b"[]", b"{}", b'{"credentials": [null]}', b"\xff",
+     b'{"schema":"triagecore.authz_credentials.v2","credentials":[{}]}'],
+)
+def test_invalid_initial_registry_is_a_preflight_refusal(trial, capsys, contents):
+    state_dir = trial.profile.state_dir
+    registry = Path(authz.CredentialStore(str(state_dir)).path)
+    if contents is None:
+        registry.unlink()
+    else:
+        registry.write_bytes(contents)
+    assert pilot.run_replacement(trial.path) == 1
+    assert capsys.readouterr().out.strip() == "stopped (credential_registry_unavailable)"
+    assert not Path(pilot.request_reservation.default_db_path(str(state_dir))).exists()
+    assert not trial.profile.pending() and not events(trial)
+    assert (trial.receipts, trial.dispatches) == (0, 0)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("schema", "unknown"), ("revoked", None), ("revoked", 0),
+    ("public_key_cose", None), ("aaguid", None),
+])
+def test_initial_registry_requires_valid_enrollment_document(trial, capsys, field, value):
+    state_dir = trial.profile.state_dir
+    registry = Path(authz.CredentialStore(str(state_dir)).path)
+    document = json.loads(registry.read_bytes())
+    record = document if field == "schema" else document["credentials"][0]
+    record[field] = value
+    registry.write_text(json.dumps(document), encoding="utf-8")
+
+    assert pilot.run_replacement(trial.path) == 1
+    assert capsys.readouterr().out.strip() == "stopped (credential_registry_unavailable)"
+    assert not Path(pilot.request_reservation.default_db_path(str(state_dir))).exists()
+    assert not trial.profile.pending() and not events(trial)
+    assert (trial.receipts, trial.dispatches) == (0, 0)
+
+
+def test_invalid_registry_after_issuance_prevents_claim(trial, monkeypatch):
+    issue = authz.issue_capability
+    registry = Path(authz.CredentialStore(str(trial.profile.state_dir)).path)
+
+    def change_registry(*args, **kwargs):
+        result = issue(*args, **kwargs)
+        document = json.loads(registry.read_bytes())
+        document["schema"] = "unknown"
+        registry.write_text(json.dumps(document), encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(authz, "issue_capability", change_registry)
+    assert pilot.run_replacement(trial.path) == 3
+    assert trial.profile.pending() and trial.dispatches == 0
+    assert _reservation_state(trial) == "authorized"
+    assert not any(row["event_type"] == authz.EVENT_CAPABILITY_CLAIMED for row in events(trial))
+
+
+def test_unreadable_registry_stops_before_reservation(trial, monkeypatch, capsys):
+    def unreadable(self):
+        raise PermissionError("private registry details")
+
+    monkeypatch.setattr(authz.CredentialStore, "load", unreadable)
+    assert pilot.run_replacement(trial.path) == 1
+    assert capsys.readouterr().out.strip() == "stopped (credential_registry_unavailable)"
+    assert not Path(pilot.request_reservation.default_db_path(str(trial.profile.state_dir))).exists()
+    assert not trial.profile.pending() and not events(trial)
+
+
+def test_registry_read_failure_after_issuance_requires_reconciliation(trial, monkeypatch, capsys):
+    load = authz.CredentialStore.load
+
+    def read(self):
+        if trial.profile.marker and trial.profile.marker[2]:
+            raise PermissionError("private registry details")
+        return load(self)
+
+    monkeypatch.setattr(authz.CredentialStore, "load", read)
+    assert pilot.run_replacement(trial.path) == 3
+    assert trial.profile.pending() and trial.dispatches == 0
+    assert _reservation_state(trial) == "authorized"
+    assert "private registry details" not in capsys.readouterr().out
 
 
 def test_declined_or_unchanged_proposal_does_not_request_key(trial):

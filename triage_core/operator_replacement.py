@@ -32,6 +32,7 @@ from triage_core.mediated_executor import (
     execute_replacement,
 )
 from triage_core.operator_pilot_profile import PilotProfileError, load_profile
+from triage_core.privacy_invariants import find_forbidden_persistent_fields
 from triage_core.run_plan_artifact import sha256_digest
 from triage_core.task_ledger import TaskLedger
 
@@ -60,11 +61,14 @@ def _read_proposal(path, maximum):
     if os.name == "nt":
         import ctypes
 
+        # Windows added os.path.isreserved in 3.13 and removed the pathlib
+        # method in 3.15. Check each component on both API generations.
+        is_reserved = getattr(os.path, "isreserved", lambda name: Path(name).is_reserved())
         if (
             len(path.drive) != 2
             or path.drive[1] != ":"
             or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3
-            or any(":" in part or Path(part).is_reserved() for part in path.parts[1:])
+            or any(":" in part or is_reserved(part) for part in path.parts[1:])
         ):
             raise _Refusal("proposal_not_local_file")
         for component in (*reversed(path.parents), path):
@@ -108,7 +112,7 @@ def _confirm_preview(profile, before, after, request_id, session_nonce):
 
 
 def _selected(profile):
-    store = authz.CredentialStore(str(profile.state_dir))
+    store = authz.CredentialStore(str(profile.state_dir), require_valid_registry=True)
     matches = [
         entry for entry in store.load() if entry.credential_id == profile.credential_id
     ]
@@ -520,7 +524,20 @@ def _run_locked(profile, proposal):
         return _Disposition(STOPPED, "proposal_unreadable")
     if before.content == content:
         return _Disposition(STOPPED, "unchanged_proposal")
-    selected, _ = _selected(profile)
+    # The receipt and approved effect record these profile values in the ledger.
+    # Check its privacy policy before a request or a key ceremony exists.
+    if find_forbidden_persistent_fields({
+        "descriptor": profile.descriptor.as_canonical_dict(),
+        "profile_digest": profile.scope_digest,
+        "approver_identity_id": profile.approver_id,
+    }):
+        return _Disposition(STOPPED, "profile_evidence_unsafe")
+    try:
+        selected, _ = _selected(profile)
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError, authz.AuthzError):
+        # Only the initial registry read is a preflight failure. A later read
+        # can fail after issuance and must retain the pending attempt.
+        return _Disposition(STOPPED, "credential_registry_unavailable")
 
     request_id, session_nonce, attempt_id = (str(uuid4()) for _ in range(3))
     print("Request ID", request_id)

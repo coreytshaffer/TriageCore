@@ -390,10 +390,20 @@ jobs:
           PY
 
   operator_replacement_qualification:
-    name: Operator replacement qualification (native Windows)
+    name: ${{ matrix.check }}
     if: github.event_name == 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.12'
+            check: Operator replacement qualification (native Windows)
+            artifact: operator-replacement-report
+          - python: '3.15'
+            check: Operator replacement qualification (native Windows, Python 3.15)
+            artifact: operator-replacement-report-py315
     permissions:
       contents: read
     steps:
@@ -402,7 +412,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python }}
 
       - name: Qualify installed pilot as a disposable standard Windows user
         shell: pwsh
@@ -412,7 +422,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: operator-replacement-report
+          name: ${{ matrix.artifact }}
           path: |
             ${{ runner.temp }}/operator-replacement-job/output/report/summary.json
             ${{ runner.temp }}/operator-replacement-job/output/report/evidence.jsonl

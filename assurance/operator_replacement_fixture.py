@@ -29,6 +29,7 @@ ALTERED = b"Changed after approval.\n"
 NEIGHBOR = b"Unrelated native qualification fixture.\n"
 CREDENTIAL = b"native-qualification-only"
 HUMAN = "pilot-operator"
+CONTENDERS_EVENT = "assurance_operator_claim_contenders"
 
 
 @dataclass
@@ -104,7 +105,7 @@ def counters(count, duplicate=False):
         yield
 
 
-def _contender(conn, gate, root, trio, content, cap_id):
+def _contender(conn, gate, root, trio, content, cap_id, attempt_id):
     from triage_core import operator_pilot_profile as profiles
     from triage_core import operator_replacement as pilot
 
@@ -117,20 +118,20 @@ def _contender(conn, gate, root, trio, content, cap_id):
             reservations = request_reservation.RequestReservationStore(request_reservation.default_db_path(state))
             gate.wait(timeout=40)
             result = pilot._claim_and_dispatch(profile, ledger, reservations, trio, content,
-                                              cap_id, str(uuid.uuid4()))
+                                              cap_id, attempt_id)
             conn.send((result.code, count.dispatches, count.native_calls, result.reason))
     finally:
         conn.close()
 
 
-def _race(root, trio, content, cap_id):
+def _race(root, trio, content, cap_id, attempts):
     ctx = get_context("spawn")
     gate = ctx.Barrier(2)
     children = []
     try:
-        for _ in range(2):
+        for attempt_id in attempts:
             receiver, sender = ctx.Pipe(duplex=False)
-            process = ctx.Process(target=_contender, args=(sender, gate, root, trio, content, cap_id))
+            process = ctx.Process(target=_contender, args=(sender, gate, root, trio, content, cap_id, attempt_id))
             process.start()
             sender.close()
             children.append((process, receiver))
@@ -193,15 +194,26 @@ def drive(root, scenario):
             tamper_sig=False, wrong_key=False, human_id=HUMAN, credential_id=CREDENTIAL,
             recorded_at=datetime.now(timezone.utc).isoformat(), private_key=key,
         )
-        if scenario == "revoked_credential_before_issuance":
+        if scenario in ("revoked_credential_before_issuance", "device_error_during_revocation"):
             authz.CredentialStore(str(root / "state")).revoke(credential.credential_id)
+            if scenario == "device_error_during_revocation":
+                raise OSError("qualification device interruption")
         return receipt
 
     def exercise_claim(profile, ledger, reservations, trio, content, capability_id, attempt_id):
         if scenario.startswith("modified_arguments."):
             trio, content = _alter(trio, content, scenario)
+        if scenario in ("replayed_approval", "two_process_claim_race"):
+            # Record the actual contenders before dispatch. The independent audit
+            # can then join either winning process to the original approved attempt.
+            attempts = [attempt_id, str(uuid.uuid4())]
+            pending = json.loads((profile.state_dir / "pending.json").read_bytes())
+            ledger.append_event(trio[1].task_id, CONTENDERS_EVENT, {
+                "client_request_id": pending["request_id"], "capability_id": pending["capability_id"],
+                "approved_attempt_id": pending["attempt_id"], "contender_attempt_ids": attempts,
+            })
         if scenario == "two_process_claim_race":
-            results = _race(root, trio, content, capability_id)
+            results = _race(root, trio, content, capability_id, attempts)
             counts.dispatches += sum(result[1] for result in results)
             counts.native_calls += sum(result[2] for result in results)
             winner, loser = sorted(results, key=lambda item: item[0])
@@ -210,7 +222,7 @@ def drive(root, scenario):
         result = real_claim_dispatch(profile, ledger, reservations, trio, content, capability_id, attempt_id)
         if scenario == "replayed_approval":
             extra_exits.append(real_claim_dispatch(profile, ledger, reservations, trio, content,
-                                                   capability_id, str(uuid.uuid4())).code)
+                                                   capability_id, attempts[1]).code)
         return result
 
     with ExitStack() as stack:

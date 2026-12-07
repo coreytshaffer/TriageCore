@@ -6,8 +6,9 @@ Use this command for one pre-existing disposable UTF-8 file under the exclusive 
 
 1. Install the package with its `authz` extra. Under the Windows **Local AppData known folder**, prepare `TriageCore/OperatorPilot` on local, unsynced NTFS. Use two real sibling directories, `workspace` and `state`. Keep both outside repositories and sync folders. Use normal files and directories with no junctions, symbolic links or hard-link aliases.
 2. Give the pilot account ownership and private access to `state`. Its allow permissions must inherit to both child files and child directories, including their descendants. Inspect the resulting ACL for existing explicit grants before provisioning any credentials. Provision an empty `state/pilot.lock` with the same private access. Keep the ledger, both SQLite stores, enrollment registry, receipts and pending-attempt information under `state`. Keep this directory dedicated to the pilot.
-3. Create `workspace/target.txt` with a known original UTF-8 value. Its owner must match the default owner on the running process's Windows token. Its file DACL must be present, non-null and protected against inheritance. Provision the supported ACL **on the disposable file**. The command only checks it. Keep a separate, unchanged control file for qualification.
-4. Provision the existing WebAuthn public enrollment registry in `state/authz/credentials.json`. Use the current, unrevoked enrollment belonging to the operator. Maintain revocation in this active registry. In private `state/profile.json`, use the exact field set below. Replace the illustrative IDs with the authorized execution enrollment. Use a single ASCII filename of up to 127 characters beginning with a letter or digit. The opaque target ID is limited to 128 characters. A prior task-review grant or enrollment alone cannot grant this effect.
+3. From the pilot root, run `icacls .\workspace` and inspect the permissions inherited by new files (the `(OI)` entries). Include access through group membership when identifying who can read a new child file. Record those readers for the trial. The executor writes proposed text to a temporary file that inherits these permissions, and an interrupted replacement can leave that file in the workspace. If any reader falls outside the proposal’s intended audience, correct the workspace permissions and recheck before using private content.
+4. Create `workspace/target.txt` with a known original UTF-8 value. Its owner must match the default owner on the running process's Windows token. Its file DACL must be present, non-null and protected against inheritance. Provision the supported ACL **on the disposable file**. The command only checks it. Keep a separate, unchanged control file for qualification.
+5. Provision the existing WebAuthn public enrollment registry in `state/authz/credentials.json`. Use the current, unrevoked enrollment belonging to the operator. Maintain revocation in this active registry. In private `state/profile.json`, use the exact field set below. Replace the illustrative IDs with the authorized execution enrollment. Use a single ASCII filename of up to 127 characters beginning with a letter or digit. The opaque target ID is limited to 128 characters. A prior task-review grant or enrollment alone cannot grant this effect.
 
 ```json
 {
@@ -36,6 +37,8 @@ Read the complete escaped before-and-after text, line endings, byte counts, targ
 | 1 | The command stopped or observed an unchanged target | Read the stage and reason. Address the precondition before starting any new proposal. |
 | 2 | Invalid CLI syntax | Consult `tc mediated replace --help`. |
 | 3 | Reconciliation or cleanup attention | Stop using this fixture and follow the investigation below. |
+
+Two setup failures occur before reservation. For `profile_evidence_unsafe`, check the target name, target ID and approver ID for values the ledger privacy rules reject, such as phone-number patterns. For `credential_registry_unavailable`, check the enrollment file’s readability and JSON format against the registry written by the enrollment command.
 
 ## Read-only investigation
 
