@@ -275,7 +275,22 @@ def test_initial_registry_requires_unambiguous_revocation(trial, capsys, revocat
     assert (trial.receipts, trial.dispatches) == (0, 0)
 
 
-@pytest.mark.parametrize("invalidity", ["schema", "contradictory_revocation"])
+def test_missing_enrolled_at_stops_before_preview_and_reservation(trial, monkeypatch, capsys):
+    state = trial.profile.state_dir
+    registry = Path(authz.CredentialStore(str(state)).path)
+    document = json.loads(registry.read_bytes())
+    del document["credentials"][0]["enrolled_at"]
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setattr(pilot, "_confirm_preview", lambda *args: pytest.fail("unexpected preview"))
+
+    assert pilot.run_replacement(trial.path) == 1
+    assert capsys.readouterr().out.strip() == "stopped (credential_registry_unavailable)"
+    assert not Path(pilot.request_reservation.default_db_path(str(state))).exists()
+    assert not trial.profile.pending() and not events(trial)
+    assert (trial.receipts, trial.dispatches) == (0, 0)
+
+
+@pytest.mark.parametrize("invalidity", ["schema", "contradictory_revocation", "missing_enrolled_at"])
 def test_invalid_registry_after_issuance_prevents_claim(trial, monkeypatch, invalidity):
     issue = authz.issue_capability
     registry = Path(authz.CredentialStore(str(trial.profile.state_dir)).path)
@@ -285,6 +300,8 @@ def test_invalid_registry_after_issuance_prevents_claim(trial, monkeypatch, inva
         document = json.loads(registry.read_bytes())
         if invalidity == "schema":
             document["schema"] = "unknown"
+        elif invalidity == "missing_enrolled_at":
+            del document["credentials"][0]["enrolled_at"]
         else:
             document["credentials"][0]["revoked_at"] = "2026-12-06T00:00:00+00:00"
         registry.write_text(json.dumps(document), encoding="utf-8")

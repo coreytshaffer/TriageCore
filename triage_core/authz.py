@@ -947,6 +947,9 @@ class CredentialStore:
             for entry in entries:
                 if not isinstance(entry, dict):
                     raise AuthzError("invalid enrollment entry")
+                # The timestamp default is for new enrollments; rereads must use stored data.
+                if "enrolled_at" not in entry:
+                    raise AuthzError("missing enrollment timestamp")
                 # In the v2 envelope only the revocation flag is a JSON boolean.
                 # The dataclass constructor checks required and unknown names.
                 for name, value in entry.items():
