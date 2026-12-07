@@ -405,6 +405,9 @@ jobs:
         run: python -m pip install -e ".[dev,authz]"
 
       - name: Exercise installed command and mandatory pilot tests
+        env:
+          # The hosted profile temp can fail the native directory-identity check.
+          TMPDIR: ${{ runner.temp }}
         shell: pwsh
         run: |
           tc mediated replace --help
@@ -423,6 +426,8 @@ jobs:
           }
 
       - name: Record the native observations and four calibration results
+        env:
+          TMPDIR: ${{ runner.temp }}
         run: python -m assurance.operator_replacement --output "$env:RUNNER_TEMP/operator-replacement-report"
 
       - name: Retain bounded native qualification evidence

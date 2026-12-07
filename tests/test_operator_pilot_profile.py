@@ -62,7 +62,14 @@ def installation(tmp_path, monkeypatch):
 
 def test_true_reader_and_marker(installation):
     from uuid import uuid4
-    p = pilot.load_profile()
+
+    try:
+        p = pilot.load_profile()
+    except pilot.PilotProfileError as exc:
+        # Show the bounded native preflight reason for this disposable fixture.
+        if isinstance(exc.__context__, pilot.storage.StorageError):
+            raise exc from exc.__context__
+        raise
     assert p.state_dir == installation / "state"
     with p.lock():
         seen = p.snapshot()
