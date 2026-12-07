@@ -89,6 +89,15 @@ def test_true_reader_and_marker(installation):
     assert p.snapshot().residue == (".tcx-tmp-sample.tmp",)
 
 
+def test_group_default_owner_refused_before_creating_state(installation, monkeypatch):
+    state = installation / "state"
+    initial = set(state.iterdir())
+    monkeypatch.setattr(pilot, "process_default_owner_sid", lambda: b"S-1-5-32-544")
+    with pytest.raises(pilot.PilotProfileError, match="state_default_owner_unsupported"):
+        pilot.load_profile()
+    assert set(state.iterdir()) == initial
+
+
 def test_state_hardlink_is_refused(installation):
     foreign = installation / "elsewhere"
     foreign.write_bytes(b"do not touch")

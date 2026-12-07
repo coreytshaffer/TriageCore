@@ -265,6 +265,9 @@ def load_profile() -> PilotProfile:
     if os.name != "nt":
         raise PilotProfileError("windows_required")
     try:
+        # Receipts, SQLite files and markers receive the process default owner.
+        if process_default_owner_sid() != storage._win_user_sid():
+            raise PilotProfileError("state_default_owner_unsupported")
         root = storage._absolute(_pilot_root())
         state = root / "state"
         workspace = root / "workspace"

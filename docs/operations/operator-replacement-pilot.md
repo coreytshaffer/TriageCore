@@ -1,6 +1,6 @@
 # Operator file replacement pilot
 
-Use this command for one pre-existing disposable UTF-8 file under the exclusive control of the operator. The terminal displays the exact old and proposed contents before a fresh WebAuthn assertion. Use the same Windows account and elevation for fixture preparation and the trial.
+Use this command for one pre-existing disposable UTF-8 file under the exclusive control of the operator. The terminal displays the exact old and proposed contents before a fresh WebAuthn assertion. Use the same standard Windows account for fixture preparation and the trial. The process token's default file owner must be that account so newly created private records keep the account as owner. A different default owner stops the command before it opens the profile.
 
 ## Prepare the private fixture
 
