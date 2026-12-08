@@ -55,9 +55,11 @@ from test_checklist_review_timeline_tk import (  # noqa: E402
     INSTALL_TEST_CLIPBOARD,
     REMOVE_TEST_CLIPBOARD,
     IsolatedClipboard,
+    focused_widget,
     focused_windows_button,
     fully_visible,
     pointer_at,
+    press,
     pump,
     tcl_standard_channels,  # noqa: F401 - shared module fixture
 )
@@ -718,12 +720,13 @@ def test_dc03_keyboard_only_completion_with_the_separate_run_list(root, folder, 
     preflight = folder["stop"]["events"][("model", "preflight")].event_id
     assert view.nav.level == "timeline" and view.tree.focus() == preflight
     assert view.tree.get_children() == tuple(folder["stop"]["ids"])
-    key(root, "<Return>")
+    assert focused_widget(root) is view.tree
+    press(view.tree, "<Return>")
     body = view.details_text.get("1.0", "end")
     assert "Saved reason: tags_invalid_response" in body and "Observed tag: none observed" in body
-    key(root, "<Escape>")
-    assert view.nav.shown_details is None and root.focus_get() is view.tree
-    key(root, "<Alt-Left>")
+    press(view.tree, "<Escape>")
+    assert view.nav.shown_details is None and focused_widget(root) is view.tree
+    press(view.tree, "<Alt-Left>")
     assert view.nav.level == "run" and root.focus_get() is view.items_tree
 
     tab_to(root, window.back_to_guide_button)
