@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 from triage_core import checklist_review as cr
+from triage_core import checklist_review_readonly as readonly
 from triage_core.checklist_review import ChecklistReviewError
 from triage_core.privacy_invariants import (
     PersistentPrivacyInvariantError,
@@ -251,6 +252,10 @@ class ReviewStore:
         self.readonly = readonly
         self._connection = connection
         self._now = now or _utc_now
+        # A read-only store keeps its root open as a verified folder; every
+        # artifact it reads is reached and read through that folder (CR-139).
+        self._folder: Optional[readonly.Folder] = None
+        self._closed = False
 
     # --- Opening ------------------------------------------------------------
 
@@ -309,16 +314,42 @@ class ReviewStore:
 
     @classmethod
     def open_readonly(cls, root: os.PathLike | str, *, now: Optional[Callable[[], datetime]] = None) -> "ReviewStore":
-        """Open an existing store read-only: no initialization, no writes."""
+        """Open an existing store read-only: no initialization, no writes.
+
+        The root is opened and kept open as a verified folder, and the database
+        file's entry is checked from it before SQLite opens the database. The
+        entry is the one the file system resolves ``checklist_review.sqlite3``
+        to, under its stored spelling (on Windows, for example,
+        ``CHECKLIST_REVIEW.SQLITE3``), and SQLite opens that entry by its
+        stored name. A root or database entry that is a link, a cloud
+        placeholder, or cannot be verified reads ``store_unreadable``."""
         path = Path(root)
-        database = path / DATABASE_NAME
-        if not database.is_file():
-            raise StoreError("store_missing")
+        try:
+            folder = readonly.Folder.open_root(path)
+        except (FileNotFoundError, NotADirectoryError):
+            raise StoreError("store_missing") from None
+        except (readonly.ReadRefused, OSError):
+            raise StoreError("store_unreadable") from None
+        try:
+            entry = folder.find(DATABASE_NAME)
+        except FileNotFoundError:
+            folder.close()
+            raise StoreError("store_missing") from None
+        except (readonly.ReadRefused, OSError):
+            folder.close()
+            raise StoreError("store_unreadable") from None
+        if not entry.plain_file:
+            folder.close()
+            raise StoreError("store_missing" if entry.is_dir and readonly.plain(entry.attributes)
+                             else "store_unreadable")
+        database = path / entry.name  # the verified entry, by its stored name
         try:
             connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None)
         except sqlite3.Error:
+            folder.close()
             raise StoreError("store_unreadable") from None
         store = cls(path, connection, readonly=True, now=now)
+        store._folder = folder
         store._configure()
         return store
 
@@ -338,9 +369,13 @@ class ReviewStore:
             raise StoreError("store_schema_unsupported")
 
     def close(self) -> None:
+        self._closed = True
         if self._connection is not None:
             self._connection.close()
             self._connection = None  # type: ignore[assignment]
+        if self._folder is not None:
+            self._folder.close()
+            self._folder = None
 
     def __enter__(self) -> "ReviewStore":
         return self
@@ -407,16 +442,41 @@ class ReviewStore:
         return digest
 
     def read_artifact(self, ref: ArtifactRef) -> ArtifactRead:
-        path = self._artifact_path(ref.sha256)
-        try:
-            data = path.read_bytes()
-        except FileNotFoundError:
-            return ArtifactRead(ref, "evidence_missing")
-        except OSError:
-            return ArtifactRead(ref, "evidence_missing")
+        """The artifact's bytes, checked against its digest. The read path
+        follows the store's access mode: a read-only store reads only through
+        its open verified folder, and once it is closed every request fails
+        with ``store_closed`` before any artifact I/O. A writable store reads
+        by pathname as before."""
+        if self.readonly:
+            if self._folder is None:
+                raise StoreError("store_closed" if self._closed else "store_unreadable")
+            data = self._read_verified(ref)
+            if data is None:
+                return ArtifactRead(ref, "evidence_missing")
+        else:
+            path = self._artifact_path(ref.sha256)
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                return ArtifactRead(ref, "evidence_missing")
+            except OSError:
+                return ArtifactRead(ref, "evidence_missing")
+        # The digest is checked over the very bytes that are returned.
         if len(data) != ref.size_bytes or _sha256(data) != ref.sha256:
             return ArtifactRead(ref, "evidence_digest_mismatch")
         return ArtifactRead(ref, "verified", data)
+
+    def _read_verified(self, ref: ArtifactRef) -> Optional[bytes]:
+        """The artifact's bytes read through the store's verified root, or
+        ``None`` when the file is absent or any folder or the file itself
+        cannot be verified. A refused file's content is never read."""
+        digest = ref.sha256
+        if not isinstance(digest, str) or len(digest) != 64 or digest.strip("0123456789abcdef"):
+            return None
+        try:
+            return self._folder.read_path((ARTIFACT_DIR, "sha256", digest[:2], digest))
+        except (FileNotFoundError, readonly.ReadFailed, OSError):
+            return None
 
     # --- Transactions -------------------------------------------------------
 
