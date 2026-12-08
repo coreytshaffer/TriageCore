@@ -846,9 +846,9 @@ class ReviewGuide:
             "Each check opens its saved run read-only and compares the folder's files before and after.",
         )
         actions = self._actions(page, 3)
-        self.choose_button = actions.add(self.scale.button(actions, "Choose review folder", self.choose_folder,
-                                                           primary=True))
-        self.start_close_button = actions.add(self.scale.button(actions, "Close", self.close))
+        self.choose_button = actions.add(self.scale.accessible_button(
+            actions, "Choose review folder", self.choose_folder, primary=True))
+        self.start_close_button = actions.add(self.scale.accessible_button(actions, "Close", self.close))
 
     def _build_chooser(self) -> None:
         scale = self.scale

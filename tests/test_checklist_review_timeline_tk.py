@@ -220,6 +220,112 @@ def press(widget, sequence):
     pump(top)
 
 
+def focused_windows_button(root, widget, caption):
+    """Find the test window's standard child by caption and verify actual keyboard focus."""
+    import ctypes
+    from ctypes import wintypes as wt
+
+    user = ctypes.WinDLL("user32")
+    user.FindWindowExW.argtypes = (wt.HWND, wt.HWND, wt.LPCWSTR, wt.LPCWSTR)
+    user.FindWindowExW.restype = user.GetFocus.restype = wt.HWND
+    container = user.FindWindowExW(widget.winfo_id(), None, "Static", None)
+    hwnd = container and user.FindWindowExW(container, None, "Button", caption)
+    assert hwnd, f"Missing native Windows button with caption {caption!r}"
+    widget.focus_force()
+    pump(root)
+    assert user.GetFocus() == hwnd
+    user.SendMessageW.argtypes = (wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+    user.SendMessageW.restype = wt.LPARAM
+    return hwnd, user.SendMessageW
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows push-button contract")
+@pytest.mark.parametrize("gesture", ["press", "alt-left"])
+def test_item_back_native_action_restores_origin_once(root, tl02, monkeypatch, gesture):
+    calls = []
+    go_back = tkview.TimelineWindow.go_back
+
+    def counted(window):
+        calls.append(window.nav.level)
+        go_back(window)
+
+    monkeypatch.setattr(tkview.TimelineWindow, "go_back", counted)
+    window = open_window(root, tl02["store"], run_id=tl02["run_id"], item_id=cr.ITEM_ID)
+    require_keyboard_focus(root, window.tree)
+    hwnd, send = focused_windows_button(root, window.back_button, "← Back to run (Alt+Left)")
+    if gesture == "press":
+        send(hwnd, 0x00F5, 0, 0)  # BM_CLICK
+    else:
+        send(hwnd, 0x0104, 0x25, 0x21000001)  # WM_SYSKEYDOWN, extended Alt+Left
+        send(hwnd, 0x0105, 0x25, 0xE1000001)
+    root.after(75, root.quit)
+    root.mainloop()
+    assert calls == ["timeline"] and window.nav.level == "run"
+    assert root.focus_get() is window.items_tree
+    assert window.items_tree.focus() == cr.ITEM_ID
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard shortcuts")
+def test_escape_from_native_back_restores_details_anchor(root, tl02s):
+    import ctypes
+    from ctypes import wintypes
+
+    window = open_window(root, tl02s["store"], run_id=tl02s["run_id"], item_id=cr.ITEM_ID)
+    tree = window.tree
+    require_keyboard_focus(root, tree)
+    tree.yview_moveto(0.25)
+    pump(root)
+    fraction = tree.yview()[0]
+    assert fraction > 0
+    row = next(iid for iid in tree.get_children() if fully_visible(tree, iid))
+    window.open_details(row)
+    assert window.nav.shown_details == row
+    hwnd, send = focused_windows_button(root, window.back_button, "← Back to run (Alt+Left)")
+    send(hwnd, 0x0100, 27, 1)
+    send(hwnd, 0x0101, 27, 0xC0000001)
+    root.after(100, root.quit)
+    root.mainloop()
+    assert window.nav.shown_details is None
+    assert root.focus_get() is tree and tree.focus() == row and tree.selection() == (row,)
+    assert tree.yview()[0] == pytest.approx(fraction)
+    # With details closed, Escape leaves the current keyboard target alone.
+    hwnd, send = focused_windows_button(root, window.back_button, "← Back to run (Alt+Left)")
+    send(hwnd, 0x0100, 27, 1)
+    send(hwnd, 0x0101, 27, 0xC0000001)
+    root.after(100, root.quit)
+    root.mainloop()
+    get_focus = ctypes.WinDLL("user32").GetFocus
+    get_focus.restype = wintypes.HWND
+    assert get_focus() == hwnd
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows page scrolling")
+def test_wheel_over_native_back_scrolls_page_both_ways(root, tl02):
+    window = open_window(root, tl02["store"], run_id=tl02["run_id"], item_id=cr.ITEM_ID)
+    window.scale.set_size("largest")
+    width, height = window.scale.min_window()
+    root.geometry(f"{width}x{height}")
+    require_keyboard_focus(root, window.tree)
+    back = window.back_button
+    hwnd, send = focused_windows_button(root, back, "← Back to run (Alt+Left)")
+    canvas = window.page.canvas
+    canvas.yview_moveto(0)
+    pump(root)
+    assert canvas.yview()[1] < 1
+    x = back.winfo_rootx() + back.winfo_width() // 2
+    y = back.winfo_rooty() + back.winfo_height() // 2
+    point = (y & 0xFFFF) << 16 | (x & 0xFFFF)
+    for delta in (-120, 120):
+        previous = canvas.yview()[0]
+        send(hwnd, 0x020A, (delta & 0xFFFF) << 16, point)
+        root.after(80, root.quit)
+        root.mainloop()
+        if delta < 0:
+            assert canvas.yview()[0] > previous
+        else:
+            assert canvas.yview()[0] < previous
+
+
 # --- Pointer: preview, pinned details, Close ----------------------------------------
 
 
@@ -297,9 +403,16 @@ def test_keyboard_preview_enter_links_escape_and_alt_left_back(root, tl02s):
     tree = window.tree
     rows = tree.get_children()
     assert window.back_button.tk_focusNext() is tree
-    require_keyboard_focus(root, window.back_button)
-
-    press(window.back_button, "<Tab>")
+    if sys.platform == "win32":
+        require_keyboard_focus(root, tree)
+        hwnd, send = focused_windows_button(root, window.back_button, "← Back to run (Alt+Left)")
+        send(hwnd, 0x0100, 9, 1)
+        send(hwnd, 0x0101, 9, 0xC0000001)
+        root.after(75, root.quit)
+        root.mainloop()
+    else:
+        require_keyboard_focus(root, window.back_button)
+        press(window.back_button, "<Tab>")
     assert root.focus_get() is tree
     assert tree.focus()[:8] in window.preview_text()
 

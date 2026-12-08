@@ -55,6 +55,7 @@ from test_checklist_review_timeline_tk import (  # noqa: E402
     INSTALL_TEST_CLIPBOARD,
     REMOVE_TEST_CLIPBOARD,
     IsolatedClipboard,
+    focused_windows_button,
     fully_visible,
     pointer_at,
     pump,
@@ -351,6 +352,20 @@ def key(root, sequence):
     pump(root)
 
 
+def open_chooser_with_enter(root, window):
+    if sys.platform != "win32":
+        require_keyboard_focus(root, window.choose_button)
+        key(root, "<Return>")
+        return
+    # Tk's focus_get() cannot name a native child. Establish Tk focus first,
+    # then send Enter to the actual Windows focus owner and check the handback.
+    require_keyboard_focus(root, window.scale.size_box)
+    hwnd, send = focused_windows_button(root, window.choose_button, "Choose review folder")
+    send(hwnd, 0x0100, 13, 1)
+    send(hwnd, 0x0101, 13, 0xC0000001)
+    wait_until(root, lambda: window.page_name == "chooser")
+
+
 def tab_to(root, widget, limit=60):
     for _ in range(limit):
         if root.focus_get() is widget:
@@ -375,6 +390,102 @@ def visible_text(window) -> str:
 
 
 # --- Cold start, blocked start, and Tk failure ----------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows push-button contract")
+def test_choose_exposes_one_native_button_with_the_visible_caption(root, folder, guards, monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+
+    calls = []
+    choose_folder = guide.ReviewGuide.choose_folder
+
+    def counted(window):
+        calls.append("choose")
+        choose_folder(window)
+
+    monkeypatch.setattr(guide.ReviewGuide, "choose_folder", counted)
+    window = open_guide(root, make_plan(folder, guards))
+    user = ctypes.WinDLL("user32")
+    find = user.FindWindowExW
+    find.argtypes = (wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
+    find.restype = wintypes.HWND
+    host = window.choose_button.winfo_id()
+    host = find(host, None, "Static", None) or host
+    button = find(host, None, "Button", "Choose review folder")
+    assert button, "Choose must host a native Windows button with its visible caption"
+    assert not find(host, button, "Button", None)
+    send = user.SendMessageW
+    send.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    send.restype = wintypes.LPARAM
+    window.scale.set_size("largest")
+    width, height = window.scale.min_window()
+    root.geometry(f"{width}x{height}")
+    pump(root)
+    rect = wintypes.RECT()
+    user.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    assert user.GetClientRect(button, ctypes.byref(rect))
+    assert rect.bottom >= window.scale.target_px - 1
+    assert int(window.choose_button.cget("highlightthickness")) == window.scale.ring_px
+    assert window.choose_button.winfo_viewable()
+    window.choose_button.configure(state="disabled")
+    user.IsWindowEnabled.argtypes = (wintypes.HWND,)
+    assert not user.IsWindowEnabled(button)
+    assert window.start_close_button.tk_focusPrev() is not window.choose_button
+    send(button, 0x00F5, 0, 0)
+    pump(root)
+    window.choose_button.configure(state="normal")
+    assert not calls and window.page_name == "start"
+    assert user.IsWindowEnabled(button)
+    send(button, 0x00F5, 0, 0)  # BM_CLICK through the real control.
+    wait_until(root, lambda: window.page_name == "chooser")
+    assert calls == ["choose"]
+    assert window.page_name == "chooser"
+    assert root.focus_lastfor() is window.chooser_tree
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows push-button contract")
+def test_start_close_native_button_closes_idle_guide_once(root, folder, guards, monkeypatch):
+    calls = []
+    close = guide.ReviewGuide.close
+
+    def counted(window):
+        calls.append(window.page_name)
+        close(window)
+
+    monkeypatch.setattr(guide.ReviewGuide, "close", counted)
+    window = open_guide(root, make_plan(folder, guards))
+    require_keyboard_focus(root, window.scale.size_box)
+    hwnd, send = focused_windows_button(root, window.start_close_button, "Close")
+    send(hwnd, 0x00F5, 0, 0)  # BM_CLICK
+    root.after(150, root.quit)
+    root.mainloop()
+    assert calls == ["start"] and not window._alive
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard traversal")
+@pytest.mark.parametrize("start", ["Choose review folder", "Close"])
+@pytest.mark.parametrize("key", [13, 32], ids=["Enter", "Space"])
+def test_native_tab_then_activate_uses_next_control(root, folder, guards, start, key):
+    window = open_guide(root, make_plan(folder, guards))
+    require_keyboard_focus(root, window.scale.size_box)
+    size_keys = []
+    window.scale.size_box.bind("<KeyPress>", lambda event: size_keys.append(event.keysym), add="+")
+    button = window.choose_button if start == "Choose review folder" else window.start_close_button
+    hwnd, send = focused_windows_button(root, button, start)
+    # Two keystrokes can reach the same child before the Tk loop polls Windows.
+    for vk in (9, key):
+        send(hwnd, 0x0100, vk, 1)
+        send(hwnd, 0x0101, vk, 0xC0000001)
+    root.after(100, root.quit)
+    root.mainloop()
+    if start == "Choose review folder":
+        assert not window._alive, "Activating after Tab from Choose should close the idle guide"
+    else:
+        assert window._alive, "Activating after leaving Close should keep the guide open"
+        assert size_keys == ["Return" if key == 13 else "space"]
+        if key == 13:
+            assert root.focus_get() is window.scale.size_box
 
 
 def test_cold_start_opens_at_larger_with_choose_folder_and_cancel_pauses(root, folder, guards, isolated_clipboard):
@@ -458,8 +569,7 @@ def test_tk_unavailable_is_reported_with_the_closed_code(folder, guards, monkeyp
 
 def test_chooser_is_keyboard_operable_and_validates_the_folder(root, folder, guards):
     window = open_guide(root, make_plan(folder, guards))
-    require_keyboard_focus(root, window.choose_button)
-    key(root, "<Return>")
+    open_chooser_with_enter(root, window)
     tree = window.chooser_tree
     assert window.page_name == "chooser" and root.focus_get() is tree
     key(root, "<Right>")
@@ -588,8 +698,7 @@ def test_guided_dc02_route_mounts_the_timeline_in_the_same_window_and_returns_to
 
 def test_dc03_keyboard_only_completion_with_the_separate_run_list(root, folder, guards):
     window = open_guide(root, make_plan(folder, guards))
-    require_keyboard_focus(root, window.choose_button)
-    key(root, "<Return>")
+    open_chooser_with_enter(root, window)
     key(root, "<Right>")
     key(root, "<Down>")
     key(root, "<Down>")
@@ -1629,8 +1738,7 @@ def test_folders_beyond_the_first_500_are_reachable_by_pointer_and_keyboard(root
     # Keyboard only: open, go to the continuation, show more, and select the last folder.
     window.handback_back_button.invoke()
     pump(root)
-    require_keyboard_focus(root, window.choose_button)
-    key(root, "<Return>")
+    open_chooser_with_enter(root, window)
     assert root.focus_get() is tree
     key(root, "<Right>")
     top = tree.get_children()[0]
@@ -1782,8 +1890,7 @@ def test_continuation_labels_keep_the_original_total_and_absolute_position(root,
     # Keyboard only through both continuations, then an explicit selection.
     window.handback_back_button.invoke()
     pump(root)
-    require_keyboard_focus(root, window.choose_button)
-    key(root, "<Return>")
+    open_chooser_with_enter(root, window)
     key(root, "<Right>")
     top = tree.get_children()[0]
     for label, first_new in (("Show more folders (501 to 1000 of 1001)", expected[500]),
