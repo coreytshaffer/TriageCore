@@ -396,13 +396,13 @@ class TimelineWindow:
                 WindowsEvidence,
             )
 
-            self._windows_events = WindowsEventList(
-                self.tree, scale, frame, select=self._on_native_selection,
-                open_event=self.open_details, preview=self._on_native_preview,
-                escape=self._on_escape, back=self._on_back,
-            )
             self._windows_evidence = WindowsEvidence(
                 self.details_text, scale, escape=self._on_escape, back=self._on_back,
+            )
+            self._windows_events = WindowsEventList(
+                self.tree, scale, frame, evidence=self._windows_evidence,
+                select=self._on_native_selection, open_event=self.open_details,
+                preview=self._on_native_preview, escape=self._on_escape, back=self._on_back,
             )
         else:
             details_scroll = ttk.Scrollbar(pane, orient="vertical", command=self.details_text.yview, takefocus=0)

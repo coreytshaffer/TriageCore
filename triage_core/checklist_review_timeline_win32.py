@@ -215,9 +215,11 @@ class _NativeControl:
             if action == "focus":
                 focused = _get_focus() == self.hwnd
                 self.ring.configure(highlightbackground=FOCUS if focused else BACKGROUND)
-            elif action in ("previous", "next"):
-                target = target.tk_focusPrev() if action == "previous" else target.tk_focusNext()
+            elif action == "previous":
+                target = target.tk_focusPrev()
                 target.focus_force()
+            elif action == "next":
+                target = self._focus_next(target)
             elif action == "enter":
                 if target is self.widget:
                     self._activate()
@@ -228,6 +230,11 @@ class _NativeControl:
             else:
                 self._dispatch(action, value)
         self._schedule()
+
+    def _focus_next(self, target):
+        target = target.tk_focusNext()
+        target.focus_force()
+        return target
 
     def _activate(self) -> None:
         pass
@@ -264,7 +271,8 @@ class WindowsEventList(_NativeControl):
     _columns = (("Event", 345), ("Time (UTC)", 190), ("Scope", 85),
                 ("Category", 180), ("Outcome", 330), ("Event ID", 280))
 
-    def __init__(self, widget, scale, ring, *, select, open_event, preview, escape, back) -> None:
+    def __init__(self, widget, scale, ring, *, evidence, select, open_event, preview, escape, back) -> None:
+        self._evidence = evidence
         self._ids: list[str] = []
         self._indices: dict[str, int] = {}
         self._callbacks = {"select": select, "open": open_event, "preview": preview}
@@ -282,6 +290,13 @@ class WindowsEventList(_NativeControl):
         for index, (label, width) in enumerate(self._columns):
             column = _Column(mask=0x0E, width=scale.px(width), text=label, subitem=index)
             _send(self.hwnd, _LVM_INSERTCOLUMNW, index, ct.addressof(column))
+
+    def _focus_next(self, target):
+        if target is self.widget:
+            # Tk traversal can skip the evidence host while the details layout settles.
+            self._evidence.focus()
+            return self._evidence.widget
+        return super()._focus_next(target)
 
     def resize(self) -> None:
         self.layout()
