@@ -334,7 +334,8 @@ class TimelineWindow:
         top = ttk.Frame(page)
         top.grid(row=0, column=0, columnspan=2, sticky="ew")
         top.columnconfigure(0, weight=1)
-        self.back_button = scale.button(top, "← Back to run (Alt+Left)", self.go_back)
+        self.back_button = scale.accessible_button(top, "← Back to run (Alt+Left)", self.go_back,
+                                                  forward_alt_left=True)
         self.back_button.grid(row=0, column=0, sticky="w")
         self.timeline_heading = WrapLabel(top, scale, text="", style="Bold.TLabel")
         self.timeline_heading.grid(row=1, column=0, sticky="ew", pady=(scale.px(6), 0))

@@ -276,6 +276,14 @@ class UiScale:
     def set_primary(button: "TargetButton", primary: bool) -> None:
         button.set_primary(primary)
 
+    def accessible_button(self, parent: tk.Misc, text: str, command: Callable[[], Any], *,
+                          primary: bool = False, forward_alt_left: bool = False) -> "TargetButton":
+        if sys.platform != "win32":
+            return self.button(parent, text, command, primary=primary)
+        button = _WindowsButton(parent, self, text, command, primary=primary, forward_alt_left=forward_alt_left)
+        self._buttons.append((button, primary))
+        return button
+
     def choice(self, parent: tk.Misc, text: str, variable: tk.StringVar, value: str) -> "TargetChoice":
         """One explicit result choice, drawn as a full-width target. Its text
         starts with a filled circle when selected and an open circle otherwise."""
@@ -399,6 +407,203 @@ class TargetButton(_Target):
         else:
             background, foreground = (SOFT if self._hover else PAPER), DARK
         self.configure(bg=background, fg=foreground, activebackground=background, activeforeground=foreground)
+
+
+class _WindowsButton(TargetButton):
+    """One Tk traversal slot surrounding one standard Windows push button."""
+
+    def __init__(self, parent: tk.Misc, scale: UiScale, text: str, command: Callable[[], Any], *,
+                 primary: bool, forward_alt_left: bool) -> None:
+        import ctypes as ct
+        from ctypes import wintypes as wt
+
+        self.scale = scale
+        self.hwnd = None
+        self.font_handle = None
+        self.font_size = None
+        self._pending: list[str | int] = []  # Keyboard commands, native actions, or signed wheel deltas.
+        self._timer = None
+        super().__init__(parent, scale, text, command, primary=primary)
+        # Keep this control's declarations private. Other ctypes callers can
+        # configure their own signatures without changing ours.
+        user = ct.WinDLL("user32", use_last_error=True)
+        common = ct.WinDLL("comctl32", use_last_error=True)
+        gdi = ct.WinDLL("gdi32", use_last_error=True)
+        callback = ct.WINFUNCTYPE(ct.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM,
+                                  ct.c_size_t, ct.c_size_t)
+
+        def declare(library, name, result, *arguments):
+            function = getattr(library, name)
+            function.argtypes = arguments
+            function.restype = result
+            return function
+
+        create = declare(user, "CreateWindowExW", wt.HWND, wt.DWORD, wt.LPCWSTR, wt.LPCWSTR,
+                         wt.DWORD, ct.c_int, ct.c_int, ct.c_int, ct.c_int, wt.HWND,
+                         wt.HMENU, wt.HINSTANCE, ct.c_void_p)
+        self._set_focus = declare(user, "SetFocus", wt.HWND, wt.HWND)
+        self._get_focus = declare(user, "GetFocus", wt.HWND)
+        self._move = declare(user, "MoveWindow", wt.BOOL, wt.HWND, ct.c_int, ct.c_int,
+                             ct.c_int, ct.c_int, wt.BOOL)
+        self._enable = declare(user, "EnableWindow", wt.BOOL, wt.HWND, wt.BOOL)
+        self._send = declare(user, "SendMessageW", wt.LPARAM, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+        self._create_font = declare(gdi, "CreateFontW", wt.HANDLE, *([ct.c_int] * 5),
+                                    *([wt.DWORD] * 8), wt.LPCWSTR)
+        self._delete_font = declare(gdi, "DeleteObject", wt.BOOL, wt.HANDLE)
+        install = declare(common, "SetWindowSubclass", wt.BOOL, wt.HWND, callback, ct.c_size_t, ct.c_size_t)
+        remove = declare(common, "RemoveWindowSubclass", wt.BOOL, wt.HWND, callback, ct.c_size_t)
+        default = declare(common, "DefSubclassProc", wt.LPARAM, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+        shift = declare(user, "GetKeyState", ct.c_short, ct.c_int)
+        self.host = self.winfo_id()
+        # A native parent receives WM_COMMAND. Keep the Tk window procedure
+        # outside the Windows callbacks, including cross-process MSAA calls.
+        self.container = create(0, "STATIC", None, 0x52000000, 0, 0, 1, 1,
+                                self.host, None, None, None)
+        if not self.container:
+            raise ct.WinError(ct.get_last_error())
+        # WS_CHILD | WS_VISIBLE | BS_MULTILINE, plus the primary button border.
+        self.hwnd = create(0, "BUTTON", text, 0x50002000 | int(primary), 0, 0, 1, 1,
+                           self.container, None, None, None)
+        if not self.hwnd:
+            raise ct.WinError(ct.get_last_error())
+
+        @callback
+        def messages(hwnd, message, wparam, lparam, subclass_id, data):
+            # These callbacks may run inside a synchronous accessibility request.
+            # Only queue work here. Calling Tcl from a window procedure can
+            # re-enter _tkinter while its thread state is released.
+            if hwnd == self.container and message == 0x0111 and lparam == self.hwnd and wparam >> 16 == 0:
+                self._pending.append("invoke")
+                return 0
+            if hwnd == self.hwnd:
+                # Forward the timeline shortcut to its existing Tk binding.
+                if forward_alt_left and message == 0x0104 and wparam == 0x25 and lparam & (1 << 29):
+                    if not lparam & (1 << 30):  # WM_SYSKEYDOWN, initial Alt+Left
+                        self._pending.append("alt-left")
+                    return 0
+                if message == 0x020A:  # WM_MOUSEWHEEL, signed high word of wParam
+                    self._pending.append(ct.c_short(wparam >> 16).value)
+                    return 0
+                if message == 0x0100:  # WM_KEYDOWN
+                    if wparam == 9:
+                        key = "previous" if shift(0x10) < 0 else "next"
+                    elif wparam == 13:
+                        key = "<Return>"
+                    elif wparam == 27:
+                        key = "<Escape>"
+                    elif wparam == 32 and ("next" in self._pending or "previous" in self._pending):
+                        # A normal Space press/release stays with the native button.
+                        # During traversal its keydown belongs to the next control.
+                        key = "<space>"
+                    else:
+                        return default(hwnd, message, wparam, lparam)
+                    if not lparam & (1 << 30):
+                        self._pending.append(key)
+                    return 0
+                if message in (0x0007, 0x0008):  # WM_SETFOCUS / WM_KILLFOCUS
+                    self._pending.append("ring")
+            if message == 0x0082:  # WM_NCDESTROY
+                remove(hwnd, self._messages, subclass_id)
+                if hwnd == self.hwnd:
+                    self.hwnd = None
+                    if self.font_handle:
+                        self._delete_font(self.font_handle)
+                        self.font_handle = None
+            return default(hwnd, message, wparam, lparam)
+
+        self._messages = messages  # The two owned windows retain this callback until destruction.
+        for hwnd in (self.container, self.hwnd):
+            if not install(hwnd, messages, 1, 0):
+                self.destroy()
+                raise RuntimeError("Could not connect the native checklist button")
+        self.bind("<Configure>", lambda _event: self._layout_native(), add="+")
+        self.bind("<FocusIn>", lambda _event: self._focus_native(), add="+")
+        self.bind("<Map>", lambda _event: self._schedule_tick(), add="+")
+        self.bind("<Unmap>", lambda _event: self._stop_timer(), add="+")
+        self.bind("<Destroy>", lambda _event: self._stop_timer(), add="+")
+        self.configure(pady=scale._button_pady)
+        self._layout_native()
+
+    def _focus_native(self) -> None:
+        if self.hwnd and self.enabled() and self._get_focus() != self.hwnd:
+            self._set_focus(self.hwnd)
+
+    def _stop_timer(self) -> None:
+        if self._timer is not None:
+            self.after_cancel(self._timer)
+            self._timer = None
+        self._pending.clear()
+
+    def _drain(self) -> None:
+        self._timer = None
+        actions, self._pending = self._pending, []
+        # Several keystrokes can arrive at the old HWND before Tk moves focus.
+        # Follow traversal in order. A pointer or accessibility click still
+        # belongs to the Windows button that received it.
+        target: tk.Misc = self
+        for action in actions:
+            if not self.hwnd or not self.winfo_viewable():
+                break
+            if action == "ring":
+                self._paint_native_focus()
+            elif isinstance(action, int):
+                self.event_generate("<MouseWheel>", delta=action)
+            elif self.enabled():
+                top = self.winfo_toplevel()
+                recipient = self if action == "invoke" else target
+                if isinstance(recipient, _WindowsButton) and self._get_focus() == recipient.hwnd:
+                    top.focus_force()
+                if action == "invoke":
+                    self.invoke()
+                elif action in ("<Return>", "<space>"):
+                    if isinstance(target, _WindowsButton):
+                        target.invoke()
+                    else:
+                        target.event_generate(action)
+                elif action == "<Escape>":
+                    top.event_generate("<Escape>")
+                    if top.focus_get() is top:
+                        target.focus_force()
+                elif action == "alt-left":
+                    top.event_generate("<Alt-Left>")
+                else:
+                    target = target.tk_focusPrev() if action == "previous" else target.tk_focusNext()
+                    target.focus_force()
+        self._schedule_tick()
+
+    def _schedule_tick(self) -> None:
+        if self._timer is None and self.hwnd and self.winfo_viewable():
+            self._timer = self.after(15, self._drain)
+
+    def _paint_native_focus(self) -> None:
+        if self.hwnd:
+            self.configure(highlightbackground=FOCUS if self._get_focus() == self.hwnd else BACKGROUND)
+
+    def configure(self, cnf=None, **options):
+        if "pady" in options:
+            options["pady"] += self.scale.ring_px
+        result = super().configure(cnf, **options)
+        if self.hwnd and "state" in options:
+            self._enable(self.hwnd, self.enabled())
+            if not self.enabled():
+                self._pending.clear()
+        return result
+
+    def _layout_native(self) -> None:
+        if not self.hwnd:
+            return
+        size = self.scale.body_px
+        if size != self.font_size:
+            font = self._create_font(-size, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, self.scale.family)
+            if font:
+                self._send(self.hwnd, 0x0030, font, 1)  # WM_SETFONT
+                if self.font_handle:
+                    self._delete_font(self.font_handle)
+                self.font_handle, self.font_size = font, size
+        ring = self.scale.ring_px
+        width, height = max(1, self.winfo_width() - 2 * ring), max(1, self.winfo_height() - 2 * ring)
+        self._move(self.container, ring, ring, width, height, True)
+        self._move(self.hwnd, 0, 0, width, height, True)
 
 
 class TargetChoice(_Target):
