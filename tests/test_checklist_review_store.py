@@ -532,3 +532,538 @@ def test_summary_reports_known_counts_coverage_and_missing(root, clock):
     human = [e for e in events_of(root, unknown.run_id) if e.step == "human"][0]
     assert human.record["measurements"]["active_operator_s"] == "unknown"
     assert human.record["measurements"]["model_generation_s"] == "inapplicable"
+
+
+# --- CR-139: verified nested reads for read-only stores ------------------------------------------
+#
+# These checks use the shared doubles below over ``checklist_review_readonly.IO``:
+# they record which objects were listed, opened, and read, and can make an
+# entry look like a reparse point, give it an unrecognized attribute, make its
+# identity unavailable, or swap it for another object between being listed and
+# being opened. The guide and timeline tests import them.
+
+import dataclasses as _dataclasses  # noqa: E402
+import pathlib as _pathlib  # noqa: E402
+
+from triage_core import checklist_review_readonly as readonly  # noqa: E402
+
+REPARSE = 0x400
+UNKNOWN = 0x10000000
+
+
+def _key(path):
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+class IODouble:
+    """Deterministic doubles over ``readonly.IO``. Real objects are opened and
+    read; the double only observes, or injects the conditions it is told to.
+
+    It also records which folder object each root open reported (``roots``),
+    how many content bytes each file delivered (``delivered``), and which
+    names the file system was asked to resolve (``looked_up``). It can
+    rewrite a folder's listing, its root identity, or a lookup's result on
+    chosen calls, or make a file's read fail after a set number of bytes."""
+
+    def __init__(self, monkeypatch):
+        io = readonly.IO
+        names = ("open_root", "open_child", "identity", "entries", "read", "close", "lookup")
+        self._real = {name: getattr(io, name) for name in names if hasattr(io, name)}  # no lookup before 82a4972's fix
+        self.looked_up = []
+        self._lookup_rewrites = {}
+        self.paths = {}
+        self.listed = []
+        self.opened = []
+        self.read = []
+        self.attributes = {}
+        self.identity_unavailable = set()
+        self.before_open = {}
+        self.during_read = {}
+        self.roots = []
+        self.delivered = {}
+        self.failed_after = {}
+        self._root_handles = set()
+        self._listing_rewrites = {}
+        self._root_rewrites = {}
+        self._read_failures = {}
+        self._calls = {}
+        for name in self._real:
+            monkeypatch.setattr(io, name, getattr(self, f"_{name}"))
+
+    # Configuration
+    def mark(self, path, attributes):
+        """List ``path`` with these attributes added (for example REPARSE or UNKNOWN)."""
+        self.attributes[_key(path)] = attributes
+
+    def unavailable(self, path):
+        self.identity_unavailable.add(_key(path))
+
+    def swap_before_open(self, path, action):
+        self.before_open[_key(path)] = action
+
+    def rewrite_listing(self, path, rewrite):
+        """List the folder ``path`` as ``rewrite(entries, call)``, where
+        ``call`` counts this folder's listings from now, starting at 1."""
+        self._listing_rewrites[_key(path)] = rewrite
+        self._calls[("list", _key(path))] = 0
+
+    def rewrite_root_identity(self, path, rewrite):
+        """Report the identity of the root folder ``path`` as
+        ``rewrite(identity, call)``, where ``call`` counts root opens of
+        ``path`` from now, starting at 1. ``rewrite`` may raise ``OSError``."""
+        self._root_rewrites[_key(path)] = rewrite
+        self._calls[("root", _key(path))] = 0
+
+    def rewrite_lookup(self, path, rewrite):
+        """Report the file-system lookup of the name ``path`` as
+        ``rewrite((volume, file_id, final_path), call)``, where ``call``
+        counts lookups of ``path`` from now, starting at 1. ``rewrite`` may
+        raise ``OSError``."""
+        self._lookup_rewrites[_key(path)] = rewrite
+        self._calls[("lookup", _key(path))] = 0
+
+    def fail_read(self, path, after_bytes):
+        """From now on, deliver ``after_bytes`` bytes of the file ``path``,
+        then fail its next read with an I/O error. ``failed_after`` records
+        how many bytes had been delivered when it failed."""
+        self._read_failures[_key(path)] = [after_bytes, 0]
+
+    # Observations
+    def was_read(self, path):
+        return _key(path) in {_key(item) for item in self.read}
+
+    def was_listed(self, path):
+        return _key(path) in {_key(item) for item in self.listed}
+
+    def read_below(self, folder):
+        base = _key(folder) + os.sep
+        return [item for item in self.read if _key(item).startswith(base)]
+
+    def bytes_delivered(self, path):
+        return self.delivered.get(_key(path), 0)
+
+    def failed_after_bytes(self, path):
+        return self.failed_after.get(_key(path))
+
+    def _count(self, kind, path):
+        key = (kind, _key(path))
+        self._calls[key] = self._calls.get(key, 0) + 1
+        return self._calls[key]
+
+    # Doubles
+    def _open_root(self, path):
+        handle = self._real["open_root"](path)
+        self.paths[handle] = path
+        self._root_handles.add(handle)
+        return handle
+
+    def _open_child(self, parent, parent_path, name, directory):
+        path = os.path.join(parent_path, name)
+        action = self.before_open.pop(_key(path), None)
+        if action is not None:
+            action()
+        handle = self._real["open_child"](parent, parent_path, name, directory)
+        self.paths[handle] = path
+        self.opened.append(path)
+        return handle
+
+    def _identity(self, handle):
+        path = self.paths.get(handle, "")
+        if _key(path) in self.identity_unavailable:
+            raise OSError("simulated: identity is not available")
+        identity = self._real["identity"](handle)
+        if handle in self._root_handles:
+            self._root_handles.discard(handle)  # the identity read made when the root is opened
+            rewrite = self._root_rewrites.get(_key(path))
+            if rewrite is not None:
+                identity = rewrite(identity, self._count("root", path))
+            self.roots.append((path, (identity.volume, identity.file_id)))
+        return identity
+
+    def _entries(self, handle):
+        path = self.paths.get(handle, "")
+        self.listed.append(path)
+        found = []
+        for entry in self._real["entries"](handle):
+            extra = self.attributes.get(_key(os.path.join(path, entry.name)), 0)
+            found.append(_dataclasses.replace(entry, attributes=entry.attributes | extra) if extra else entry)
+        rewrite = self._listing_rewrites.get(_key(path))
+        if rewrite is not None:
+            found = rewrite(found, self._count("list", path))
+        return found
+
+    def _read(self, handle, size):
+        path = self.paths.get(handle, "")
+        key = _key(path)
+        failure = self._read_failures.get(key)
+        if failure is not None:
+            limit, given = failure
+            if given >= limit:
+                del self._read_failures[key]
+                self.failed_after[key] = given
+                raise OSError("simulated: the read failed part way")
+            size = min(size, limit - given)
+        data = self._real["read"](handle, size)
+        if data:
+            if failure is not None:
+                failure[1] += len(data)
+            self.read.append(path)
+            self.delivered[key] = self.delivered.get(key, 0) + len(data)
+            action = self.during_read.pop(key, None)
+            if action is not None:
+                action()
+        return data
+
+    def _close(self, handle):
+        self.paths.pop(handle, None)
+        self._root_handles.discard(handle)
+        return self._real["close"](handle)
+
+    def _lookup(self, parent, parent_path, name):
+        path = os.path.join(parent_path, name)
+        self.looked_up.append(path)
+        result = self._real["lookup"](parent, parent_path, name)
+        rewrite = self._lookup_rewrites.get(_key(path))
+        if rewrite is not None:
+            result = rewrite(result, self._count("lookup", path))
+        return result
+
+
+class PathnameReads:
+    """Records any read by pathname (``Path.read_bytes``, ``Path.open``,
+    ``open``) of a file below ``folder``."""
+
+    def __init__(self, monkeypatch, folder):
+        self.base = _key(folder) + os.sep
+        self.reads = []
+        import builtins
+
+        for owner, name in ((_pathlib.Path, "read_bytes"), (_pathlib.Path, "open"), (builtins, "open")):
+            original = getattr(owner, name)
+
+            def wrapper(*args, _original=original, **kwargs):
+                if args and not isinstance(args[0], int):
+                    try:
+                        target = _key(args[0])
+                    except TypeError:
+                        target = ""
+                    if target.startswith(self.base):
+                        self.reads.append(target)
+                return _original(*args, **kwargs)
+
+            monkeypatch.setattr(owner, name, wrapper)
+
+
+def _replace_with(path, data):
+    """Swap ``path`` for a different file object with other bytes."""
+    def action():
+        fresh = path.with_name(path.name + ".swap")
+        fresh.write_bytes(data)
+        os.replace(fresh, path)
+    return action
+
+
+def _artifact_file(root, ref):
+    return root / store_module.ARTIFACT_DIR / "sha256" / ref.sha256[:2] / ref.sha256
+
+
+def test_readonly_artifact_reads_go_through_verified_objects(root, clock, monkeypatch):
+    raw = (FIXTURES / "recorded" / "R01_DC-02_slm.txt").read_bytes()
+    outcome = run_case(root, clock, model=ScriptedModel(raw.decode("utf-8")))
+    output_ref = event_of(events_of(root, outcome.run_id), "model").artifacts["output"]
+    double = IODouble(monkeypatch)
+    pathname = PathnameReads(monkeypatch, root / store_module.ARTIFACT_DIR)
+    with ReviewStore.open_readonly(root) as store:
+        output = store.read_artifact(output_ref)
+        definition = store.load_definition("docrev-v1")
+        templates = [store.read_artifact(definition.artifact(name)) for name in ("system_text", "user_template")]
+    assert output.status == "verified" and output.data == raw
+    assert hashlib.sha256(output.data).hexdigest() == output_ref.sha256
+    assert [read.status for read in templates] == ["verified", "verified"]
+    assert templates[1].data == cr.USER_TEMPLATE.encode("utf-8")
+    for ref in (output_ref, definition.artifact("system_text"), definition.artifact("user_template")):
+        assert double.was_read(_artifact_file(root, ref)), "read from a verified handle"
+    assert pathname.reads == [], "no artifact is read by pathname"
+    assert double.was_listed(root / store_module.ARTIFACT_DIR / "sha256")
+
+
+@pytest.mark.parametrize("condition", ["reparse-file", "unknown-attribute", "identity-unavailable", "reparse-folder",
+                                       "swapped-file", "changed-while-read"])
+def test_a_refused_or_changed_artifact_reads_as_missing_and_its_content_is_never_used(root, clock, monkeypatch,
+                                                                                    condition):
+    raw = (FIXTURES / "recorded" / "R01_DC-02_slm.txt").read_bytes()
+    outcome = run_case(root, clock, model=ScriptedModel(raw.decode("utf-8")))
+    ref = event_of(events_of(root, outcome.run_id), "model").artifacts["output"]
+    target = _artifact_file(root, ref)
+    double = IODouble(monkeypatch)
+    if condition == "reparse-file":
+        double.mark(target, REPARSE)
+    elif condition == "unknown-attribute":
+        double.mark(target, UNKNOWN)
+    elif condition == "identity-unavailable":
+        double.unavailable(target)
+    elif condition == "reparse-folder":
+        double.mark(target.parent, REPARSE)
+    elif condition == "swapped-file":
+        double.swap_before_open(target, _replace_with(target, raw))  # same bytes, a different file object
+    elif condition == "changed-while-read":
+        double.during_read[_key(target)] = lambda: target.open("ab").write(b"!")
+    with ReviewStore.open_readonly(root) as store:
+        read = store.read_artifact(ref)
+    assert read.status == "evidence_missing" and read.data is None
+    if condition == "changed-while-read":
+        assert double.was_read(target), "the change was seen while the verified file was read"
+    else:
+        assert not double.was_read(target), "a refused target's content is never read"
+    if condition == "reparse-folder":
+        assert not double.was_listed(target.parent), "a refused folder is never listed"
+
+
+def test_missing_and_mismatched_artifacts_keep_their_statuses(root, clock):
+    outcome = run_case(root, clock)
+    ref = event_of(events_of(root, outcome.run_id), "model").artifacts["output"]
+    target = _artifact_file(root, ref)
+    original = target.read_bytes()
+    target.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    with ReviewStore.open_readonly(root) as store:
+        assert store.read_artifact(ref).status == "evidence_digest_mismatch"
+    target.unlink()
+    with ReviewStore.open_readonly(root) as store:
+        assert store.read_artifact(ref).status == "evidence_missing"
+
+
+def test_writable_store_reads_are_unchanged_and_bypass_the_verified_reader(root, clock, monkeypatch):
+    outcome = run_case(root, clock)
+    ref = event_of(events_of(root, outcome.run_id), "model").artifacts["output"]
+    double = IODouble(monkeypatch)
+    with ReviewStore.open(root, now=clock.now) as store:
+        assert store.read_artifact(ref).status == "verified"
+        assert store.verify_definition_templates(store.load_definition("docrev-v1"))[1] == cr.USER_TEMPLATE
+    assert double.read == [] and double.opened == []
+
+
+def test_readonly_open_binds_a_plain_root_and_database_entry(root, tmp_path, monkeypatch):
+    with ReviewStore.open_readonly(root) as store:
+        assert store.list_runs() == []
+    (tmp_path / "plain-file").write_text("x", encoding="utf-8")
+    for absent in (tmp_path / "absent", tmp_path / "plain-file", tmp_path):
+        with pytest.raises(StoreError) as raised:
+            ReviewStore.open_readonly(absent)
+        assert raised.value.reason_code == "store_missing"
+    double = IODouble(monkeypatch)
+    double.mark(root / store_module.DATABASE_NAME, REPARSE)
+    with pytest.raises(StoreError) as raised:
+        ReviewStore.open_readonly(root)
+    assert raised.value.reason_code == "store_unreadable"
+    assert not double.was_read(root / store_module.DATABASE_NAME)
+
+
+# --- CR-139 corrective grant on f0232cd: closed stores and read phases ---------------------------
+
+
+def _artifact_io(double, pathname):
+    return {"pathname reads": len(pathname.reads), "root opens": len(double.roots), "child opens": len(double.opened),
+            "listings": len(double.listed), "content reads": len(double.read)}
+
+
+NO_ARTIFACT_IO = {"pathname reads": 0, "root opens": 0, "child opens": 0, "listings": 0, "content reads": 0}
+
+
+@pytest.mark.parametrize("closing", ["explicit-close", "context-manager-exit"])
+def test_a_closed_readonly_store_refuses_artifact_reads_with_no_artifact_io(root, clock, monkeypatch, closing):
+    raw = (FIXTURES / "recorded" / "R01_DC-02_slm.txt").read_bytes()
+    outcome = run_case(root, clock, model=ScriptedModel(raw.decode("utf-8")))
+    if closing == "explicit-close":
+        store = ReviewStore.open_readonly(root)
+        ref = event_of(store.list_events(outcome.run_id), "model").artifacts["output"]
+        opened = store.read_artifact(ref)
+        store.close()
+    else:
+        with ReviewStore.open_readonly(root) as store:
+            ref = event_of(store.list_events(outcome.run_id), "model").artifacts["output"]
+            opened = store.read_artifact(ref)
+    assert opened.status == "verified" and opened.data == raw, "while open, the store verified the fixture bytes"
+
+    double = IODouble(monkeypatch)
+    pathname = PathnameReads(monkeypatch, root)
+    outcomes = []
+    for _ in range(2):  # a repeated request fails the same way
+        try:
+            read = store.read_artifact(ref)
+            outcomes.append(f"returned {read.status}")
+        except StoreError as exc:
+            outcomes.append(f"failed {exc.reason_code}")
+            assert str(exc) == "store_closed" and str(root) not in repr(exc), "fixed and path-free"
+    io_after_close = _artifact_io(double, pathname)
+    assert outcomes == ["failed store_closed"] * 2, f"after {closing}: {outcomes}, artifact I/O {io_after_close}"
+    assert io_after_close == NO_ARTIFACT_IO, f"after {closing}: artifact I/O {io_after_close}"
+
+
+def test_open_stores_keep_their_read_paths(root, clock, monkeypatch):
+    raw = (FIXTURES / "recorded" / "R01_DC-02_slm.txt").read_bytes()
+    outcome = run_case(root, clock, model=ScriptedModel(raw.decode("utf-8")))
+    ref = event_of(events_of(root, outcome.run_id), "model").artifacts["output"]
+    target = _artifact_file(root, ref)
+    double = IODouble(monkeypatch)
+    pathname = PathnameReads(monkeypatch, root / store_module.ARTIFACT_DIR)
+    with ReviewStore.open_readonly(root) as store:
+        read = store.read_artifact(ref)
+    assert read.status == "verified" and read.data == raw
+    assert double.bytes_delivered(target) == len(raw) and pathname.reads == [], "read-only: verified handle only"
+    double.read.clear()
+    with ReviewStore.open(root, now=clock.now) as store:
+        read = store.read_artifact(ref)
+    assert read.status == "verified" and read.data == raw
+    assert double.read == [] and pathname.reads and set(pathname.reads) == {_key(target)}, "writable: by pathname"
+
+
+@pytest.mark.parametrize("phase", ["refused-before-content", "interrupted-after-two-bytes", "changed-while-read"])
+def test_consume_reports_how_far_a_failed_read_got(root, clock, monkeypatch, phase):
+    raw = (FIXTURES / "recorded" / "R01_DC-02_slm.txt").read_bytes()
+    outcome = run_case(root, clock, model=ScriptedModel(raw.decode("utf-8")))
+    target = _artifact_file(root, event_of(events_of(root, outcome.run_id), "model").artifacts["output"])
+    double = IODouble(monkeypatch)
+    if phase == "refused-before-content":
+        double.unavailable(target)
+    elif phase == "interrupted-after-two-bytes":
+        double.fail_read(target, 2)
+    else:
+        double.during_read[_key(target)] = lambda: target.open("ab").write(b"!")
+    sink = []
+    with readonly.Folder.open_root(target.parent) as folder:
+        with pytest.raises(Exception) as raised:
+            folder.consume(folder.find(target.name), sink.append)
+    delivered = sum(map(len, sink))
+    kind = {"refused-before-content": "ReadRefused", "interrupted-after-two-bytes": "ReadInterrupted",
+            "changed-while-read": "ReadInconsistent"}[phase]
+    assert type(raised.value).__name__ == kind, f"{phase}: {type(raised.value).__name__} after {delivered} bytes"
+    if phase == "refused-before-content":
+        assert delivered == 0
+    elif phase == "interrupted-after-two-bytes":
+        assert delivered == 2 == double.failed_after_bytes(target)
+    else:
+        assert delivered >= len(raw), "the whole file was read before the final check failed"
+    assert getattr(raised.value, "bytes_read", 0) == delivered == double.bytes_delivered(target)
+
+
+# --- CR-139 corrective grant on 82a4972: Windows filenames --------------------------------------
+#
+# Two ordinary fixtures in the disposable store, opened through the normal
+# read-only entry point. Windows (NTFS) keeps ``Maße.txt`` and ``Masse.txt`` as
+# two files even though ``str.casefold`` maps both to ``masse.txt``, and its
+# case-insensitive lookup resolves ``checklist_review.sqlite3`` to a database
+# stored as ``CHECKLIST_REVIEW.SQLITE3``. The guide checks are in
+# ``test_checklist_review_guide_tk``.
+
+SHARP_S_NAME = "Maße.txt"
+DOUBLE_S_NAME = "Masse.txt"
+STORED_DATABASE_SPELLING = "CHECKLIST_REVIEW.SQLITE3"
+
+
+def write_folding_pair(folder):
+    """Write ``Maße.txt`` and ``Masse.txt`` with different bytes and confirm
+    that the file system keeps them as two files. Returns their SHA-256s."""
+    contents = {SHARP_S_NAME: b"fixture: sharp s\n", DOUBLE_S_NAME: b"fixture: double s\n"}
+    for name, data in contents.items():
+        (folder / name).write_bytes(data)
+    listed = sorted(name for name in os.listdir(folder) if name in contents)
+    assert SHARP_S_NAME.casefold() == DOUBLE_S_NAME.casefold(), "the pair is equal under casefold"
+    assert listed == sorted(contents), f"the file system lists both native names: {listed!r}"
+    assert os.stat(folder / SHARP_S_NAME).st_ino != os.stat(folder / DOUBLE_S_NAME).st_ino, "two file identities"
+    for name, data in contents.items():
+        assert (folder / name).read_bytes() == data, f"{name} kept its own bytes"
+    return {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}
+
+
+def store_database_under_stored_spelling(folder):
+    """Rename a closed store's database to ``CHECKLIST_REVIEW.SQLITE3`` and
+    confirm that the canonical name resolves to that same file."""
+    os.rename(folder / store_module.DATABASE_NAME, folder / STORED_DATABASE_SPELLING)
+    listed = [name for name in os.listdir(folder) if name.lower() == store_module.DATABASE_NAME]
+    assert listed == [STORED_DATABASE_SPELLING], f"stored spelling {listed!r}"
+    if not (folder / store_module.DATABASE_NAME).exists():
+        pytest.skip("case-sensitive fixture folder: checklist_review.sqlite3 does not name CHECKLIST_REVIEW.SQLITE3")
+    assert os.path.samefile(folder / store_module.DATABASE_NAME, folder / STORED_DATABASE_SPELLING)
+
+
+def test_readonly_store_opens_with_two_files_that_only_casefold_would_merge(root, clock, monkeypatch):
+    raw = (FIXTURES / "recorded" / "R01_DC-02_slm.txt").read_bytes()
+    outcome = run_case(root, clock, model=ScriptedModel(raw.decode("utf-8")))
+    digests = write_folding_pair(root)
+    double = IODouble(monkeypatch)
+    try:
+        store = ReviewStore.open_readonly(root)
+    except StoreError as exc:
+        pytest.fail(f"open_readonly refused the store holding {SHARP_S_NAME!r} and {DOUBLE_S_NAME!r}: {exc}")
+    with store:
+        assert [run.run_id for run in store.list_runs()] == [outcome.run_id]
+        read = store.read_artifact(event_of(store.list_events(outcome.run_id), "model").artifacts["output"])
+    assert read.status == "verified" and read.data == raw, "nested evidence still reads through verified files"
+
+    with readonly.Folder.open_root(root) as folder:
+        listed = {entry.name: entry for entry in folder.entries()}
+        assert {SHARP_S_NAME, DOUBLE_S_NAME} <= set(listed), "both native names are listed"
+        assert listed[SHARP_S_NAME].file_id != listed[DOUBLE_S_NAME].file_id
+        for name in (SHARP_S_NAME, DOUBLE_S_NAME):
+            entry = folder.find(name)
+            assert (entry.name, entry.file_id) == (name, listed[name].file_id), f"{name} finds its own entry"
+            assert hashlib.sha256(folder.read_file(entry)).hexdigest() == digests[name]
+    assert double.looked_up == [], "exact native names need no file-system lookup"
+
+
+def test_readonly_store_opens_the_database_under_its_stored_spelling(root, clock, monkeypatch):
+    raw = (FIXTURES / "recorded" / "R01_DC-02_slm.txt").read_bytes()
+    outcome = run_case(root, clock, model=ScriptedModel(raw.decode("utf-8")))
+    store_database_under_stored_spelling(root)
+    before = sorted(os.listdir(root))
+    double = IODouble(monkeypatch)
+    with ReviewStore.open_readonly(root) as store:
+        assert [run.run_id for run in store.list_runs()] == [outcome.run_id]
+        read = store.read_artifact(event_of(store.list_events(outcome.run_id), "model").artifacts["output"])
+    assert read.status == "verified" and read.data == raw
+    assert sorted(os.listdir(root)) == before, "nothing created or renamed, and the stored spelling is kept"
+    with readonly.Folder.open_root(root) as folder:
+        entry = folder.find(store_module.DATABASE_NAME)
+        assert entry.name == STORED_DATABASE_SPELLING and entry.plain_file, "the entry the store opens"
+    assert [os.path.basename(path) for path in double.looked_up] == [store_module.DATABASE_NAME] * 2, \
+        "only the canonical database name needed the file system's lookup: once by the store, once above"
+
+
+def _drop_stored_spelling(entries, call):
+    return [entry for entry in entries if entry.name != STORED_DATABASE_SPELLING]
+
+
+def _unverifiable_lookup(result, call):
+    raise OSError("simulated: the lookup cannot be completed")
+
+
+def _lookup_on_another_volume(result, call):
+    volume, file_id, final = result
+    return volume ^ 1, file_id, final
+
+
+@pytest.mark.parametrize(("condition", "code"), [
+    ("lookup-unverifiable", "store_unreadable"),
+    ("lookup-on-another-volume", "store_unreadable"),
+    ("resolves-to-an-unlisted-object", "store_missing"),
+    ("stored-spelling-is-a-folder", "store_missing"),
+    ("no-database", "store_missing"),
+])
+def test_a_database_lookup_that_cannot_be_tied_to_a_listed_file_fails_closed(root, monkeypatch, condition, code):
+    store_database_under_stored_spelling(root)
+    double = IODouble(monkeypatch)
+    if condition == "lookup-unverifiable":
+        double.rewrite_lookup(root / store_module.DATABASE_NAME, _unverifiable_lookup)
+    elif condition == "lookup-on-another-volume":
+        double.rewrite_lookup(root / store_module.DATABASE_NAME, _lookup_on_another_volume)
+    elif condition == "resolves-to-an-unlisted-object":
+        double.rewrite_listing(root, _drop_stored_spelling)
+    elif condition == "stored-spelling-is-a-folder":
+        os.rename(root / STORED_DATABASE_SPELLING, root / "moved-aside.sqlite3")
+        (root / STORED_DATABASE_SPELLING).mkdir()
+    else:
+        (root / STORED_DATABASE_SPELLING).unlink()
+    with pytest.raises(StoreError) as raised:
+        ReviewStore.open_readonly(root)
+    assert raised.value.reason_code == code, f"{condition}: {raised.value.reason_code}"
+    assert not double.was_read(root / STORED_DATABASE_SPELLING)

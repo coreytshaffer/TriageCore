@@ -40,7 +40,9 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
         metavar="DIR",
         help="Private local review store directory, outside shared, synced, and version-controlled folders",
     )
-    actions = parser.add_subparsers(dest="checklist_review_action", required=True, metavar="{save,run,show,review}")
+    actions = parser.add_subparsers(
+        dest="checklist_review_action", required=True, metavar="{save,run,show,review,timeline}"
+    )
 
     save = actions.add_parser("save", help="Freeze the workflow definition under a reference (creates the store if new)")
     save.add_argument("--workflow", required=True, help="Workflow reference, for example docrev-v1")
@@ -75,6 +77,22 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
     review.add_argument("--note-file", help="Private rationale note (UTF-8, at most 8 KiB)")
     review.add_argument("--active-seconds", type=float, help="Active operator seconds, if measured")
 
+    timeline = actions.add_parser(
+        "timeline",
+        help="Open a read-only window over a run's saved events (no model, no writes)",
+    )
+    timeline.add_argument("--run", dest="run_id", help="Run ID; opens the run's saved decision and items")
+    timeline.add_argument("--item", help=f"Item ID, for example {cr.ITEM_ID}; with --run, opens its timeline")
+    timeline.add_argument(
+        "--event", dest="event_id", help="Event ID of the run; with --run and --item, focuses and previews that row"
+    )
+    timeline.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_only",
+        help="Print metadata only (no case text, model text, or notes) and open no window",
+    )
+
 
 def run(args: argparse.Namespace) -> int:
     action = args.checklist_review_action
@@ -87,6 +105,8 @@ def run(args: argparse.Namespace) -> int:
             return _show(args)
         if action == "review":
             return _review(args)
+        if action == "timeline":
+            return _timeline(args)
     except ChecklistReviewError as exc:
         _emit([f"tc: error: checklist-review {action}: {exc.reason_code}"], sys.stderr)
         return EXIT_ERROR
@@ -196,6 +216,31 @@ def _review(args: argparse.Namespace) -> int:
     ]
     _emit(lines)
     return EXIT_OK
+
+
+def _timeline(args: argparse.Namespace) -> int:
+    """Read-only inspection (CR-139). The timeline modules load only here."""
+    usage = None
+    if args.item is not None and args.run_id is None:
+        usage = "--item requires --run"
+    elif args.event_id is not None and (args.run_id is None or args.item is None):
+        usage = "--event requires --run and --item"
+    if usage is not None:
+        _emit([f"{COMMAND} timeline: error: {usage}"], sys.stderr)
+        return 2
+
+    from triage_core import checklist_review_timeline as timeline
+
+    snapshot = timeline.load_snapshot(args.checklist_review_store)
+    navigator = timeline.Navigator.enter(snapshot, run_id=args.run_id, item_id=args.item, event_id=args.event_id)
+    if args.list_only:
+        _emit(timeline.render_list(snapshot, navigator))
+        return EXIT_OK
+    try:
+        from triage_core import checklist_review_timeline_tk as window
+    except ImportError:
+        raise ChecklistReviewError("timeline_display_unavailable") from None
+    return window.launch(snapshot, navigator)
 
 
 # --- Rendering --------------------------------------------------------------
