@@ -181,6 +181,9 @@ class TimelineWindow:
         self._set_title = set_title or root.title
         self._columns: dict[str, tuple] = {}
         self._fit_pending = False
+        self._windows_events = None
+        self._windows_evidence = None
+        self._windows_anchor = None
         self.active = True
         self.size_control: Optional[ttk.Frame] = None
 
@@ -230,6 +233,7 @@ class TimelineWindow:
         self.nav = navigator
         self._filled_timeline = None
         self._opened_marker = None
+        self._windows_anchor = None
         self.active = True
         self.render()
 
@@ -248,7 +252,7 @@ class TimelineWindow:
     def _bind_ring(frame: tk.Frame, widget: tk.Widget) -> None:
         bind_ring(frame, widget)
 
-    def _tree(self, parent: tk.Misc, columns: tuple, height: int) -> tuple[tk.Frame, ttk.Treeview]:
+    def _tree(self, parent: tk.Misc, columns: tuple, height: int, *, native_scrollbars: bool = False) -> tuple[tk.Frame, ttk.Treeview]:
         frame = self._ring(parent)
         tree = ttk.Treeview(
             frame, columns=[name for name, _, _ in columns], show="headings", height=height, selectmode="browse"
@@ -256,12 +260,13 @@ class TimelineWindow:
         for name, heading, _ in columns:
             tree.heading(name, text=heading, anchor="w")
             tree.column(name, minwidth=40, stretch=False, anchor="w")
-        vertical = ttk.Scrollbar(frame, orient="vertical", command=tree.yview, takefocus=0)
-        horizontal = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview, takefocus=0)
-        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
         tree.grid(row=0, column=0, sticky="nsew")
-        vertical.grid(row=0, column=1, sticky="ns")
-        horizontal.grid(row=1, column=0, sticky="ew")
+        if not native_scrollbars:
+            vertical = ttk.Scrollbar(frame, orient="vertical", command=tree.yview, takefocus=0)
+            horizontal = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview, takefocus=0)
+            tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+            vertical.grid(row=0, column=1, sticky="ns")
+            horizontal.grid(row=1, column=0, sticky="ew")
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
         self._bind_ring(frame, tree)
@@ -274,6 +279,8 @@ class TimelineWindow:
         focused = tree.focus()
         if focused and tree.exists(focused):
             tree.see(focused)
+            if self._windows_events is not None and tree is self.tree:
+                self._windows_events.select(focused)
 
     def _pad(self) -> int:
         return self.scale.px(12)
@@ -343,7 +350,8 @@ class TimelineWindow:
         left = ttk.Frame(page)
         left.grid(row=1, column=0, sticky="nsew", pady=(scale.px(8), 0))
         left.columnconfigure(0, weight=1)
-        frame, self.tree = self._tree(left, TIMELINE_COLUMNS, self.TREE_ROWS)
+        windows = sys.platform == "win32"
+        frame, self.tree = self._tree(left, TIMELINE_COLUMNS, self.TREE_ROWS, native_scrollbars=windows)
         frame.grid(row=0, column=0, sticky="new")
         self.tree.tag_configure("opened", font=self._bold)
         self.preview_var = tk.StringVar(value="")
@@ -380,10 +388,26 @@ class TimelineWindow:
             padx=scale.px(6),
             pady=scale.px(4),
         )
-        details_scroll = ttk.Scrollbar(pane, orient="vertical", command=self.details_text.yview, takefocus=0)
-        self.details_text.configure(yscrollcommand=details_scroll.set, state="disabled")
+        self.details_text.configure(state="disabled")
         self.details_text.grid(row=1, column=0, sticky="nsew", pady=(scale.px(6), 0))
-        details_scroll.grid(row=1, column=1, sticky="ns", pady=(scale.px(6), 0))
+        if windows:
+            from .checklist_review_timeline_win32 import (
+                WindowsEventList,
+                WindowsEvidence,
+            )
+
+            self._windows_events = WindowsEventList(
+                self.tree, scale, frame, select=self._on_native_selection,
+                open_event=self.open_details, preview=self._on_native_preview,
+                escape=self._on_escape, back=self._on_back,
+            )
+            self._windows_evidence = WindowsEvidence(
+                self.details_text, scale, escape=self._on_escape, back=self._on_back,
+            )
+        else:
+            details_scroll = ttk.Scrollbar(pane, orient="vertical", command=self.details_text.yview, takefocus=0)
+            self.details_text.configure(yscrollcommand=details_scroll.set)
+            details_scroll.grid(row=1, column=1, sticky="ns", pady=(scale.px(6), 0))
         self.details_text.tag_configure("heading", font=self._bold, spacing1=scale.px(6))
         for sequence in BLOCKED_COPY_SEQUENCES:
             self.details_text.bind(sequence, _break)
@@ -393,8 +417,10 @@ class TimelineWindow:
         self.links_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(scale.px(6), 0))
         buttons = FlowRow(pane, scale)
         buttons.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(scale.px(6), 0))
-        self.details_back_button = buttons.add(scale.button(buttons, "Back (previous details)", self.details_back))
-        self.close_button = buttons.add(scale.button(buttons, "Close details (Esc)", self.close_details))
+        self.details_back_button = buttons.add(
+            scale.accessible_button(buttons, "Back (previous details)", self.details_back)
+        )
+        self.close_button = buttons.add(scale.accessible_button(buttons, "Close details (Esc)", self.close_details))
 
         tree = self.tree
         tree.bind("<Motion>", self._on_motion)
@@ -424,6 +450,9 @@ class TimelineWindow:
         self.details_text.configure(highlightthickness=self.scale.ring_px, padx=self.scale.px(6),
                                     pady=self.scale.px(4))
         self.details_text.tag_configure("heading", spacing1=self.scale.px(6))
+        if self._windows_events is not None:
+            self._windows_events.resize()
+            self._windows_evidence.layout()
         for tree in (self.runs_tree, self.items_tree, self.tree):
             self._fit_columns(tree)
         self._fit_lists()
@@ -485,12 +514,12 @@ class TimelineWindow:
         level = self.nav.level
         if level == "runs":
             self._set_title(TITLE)
-            self._render_runs()
             self.runs_page.grid(row=0, column=0, sticky="nsew")
+            self._render_runs()
         elif level == "run":
             self._set_title(f"{TITLE} - run {self.nav.run_id}")
-            self._render_run()
             self.run_page.grid(row=0, column=0, sticky="nsew")
+            self._render_run()
         else:
             self._set_title(f"{TITLE} - run {self.nav.run_id}")
             self.timeline_page.grid(row=0, column=0, sticky="nsew")
@@ -549,6 +578,8 @@ class TimelineWindow:
                     values=(row.seq, row.time_text, row.scope, row.category, row.stage, row.actor, row.outcome,
                             row.event_id),
                 )
+            if self._windows_events is not None:
+                self._windows_events.set_rows(timeline.rows)
             self._filled_timeline = key
             self._opened_marker = None
             self._fit_columns(tree)
@@ -562,7 +593,11 @@ class TimelineWindow:
         tree.focus(iid)
         tree.selection_set(iid)
         tree.see(iid)
-        tree.focus_set()
+        if tree is self.tree and self._windows_events is not None:
+            self._windows_events.select(iid)
+            self._windows_events.focus()
+        else:
+            tree.focus_set()
 
     def preview_text(self) -> str:
         return self.preview_var.get()
@@ -601,7 +636,7 @@ class TimelineWindow:
             self.command_label.configure(text=f"Open this row: {details.command}")
             for link in details.links:
                 suffix = "" if link.in_run else " (not in this run)"
-                button = self.scale.button(
+                button = self.scale.accessible_button(
                     self.links_frame,
                     f"{link.label}: {link.event_id[:8]}{suffix}",
                     lambda target=link.event_id: self.follow(target),
@@ -614,6 +649,8 @@ class TimelineWindow:
         self.links_frame.refresh()
         text.configure(state="disabled")
         text.yview_moveto(0.0)
+        if self._windows_evidence is not None:
+            self._windows_evidence.set_text(text.get("1.0", "end-1c"))
         self._mark_opened()
         if self.page is not None:
             self.page.schedule()
@@ -682,15 +719,19 @@ class TimelineWindow:
     def go_back(self) -> None:
         if self.nav.level == "runs":
             return
+        if self._windows_events is not None and self.nav.level == "timeline":
+            self.root.focus_force()
         self.nav.back()
         self.render()
 
     def open_details(self, event_id: str) -> None:
         if not event_id:
             return
-        self.tree.focus(event_id)
-        self.tree.selection_set(event_id)
-        self.nav.open_details(event_id, self.tree.yview()[0])
+        if self._windows_events is not None:
+            self._windows_anchor = self._windows_events.scroll_anchor()
+        fraction = self.tree.yview()[0]
+        self._show_row(event_id)
+        self.nav.open_details(event_id, fraction)
         self._render_details()
         self._render_preview()
 
@@ -699,7 +740,10 @@ class TimelineWindow:
         self._show_row(event_id)
         self._render_details()
         self._render_preview()
-        self.details_text.focus_set()
+        if self._windows_evidence is not None:
+            self._windows_evidence.focus()
+        else:
+            self.details_text.focus_set()
 
     def details_back(self) -> None:
         shown = self.nav.details_back()
@@ -707,7 +751,10 @@ class TimelineWindow:
             self._show_row(shown)
             self._render_details()
             self._render_preview()
-            self.details_text.focus_set()
+            if self._windows_events is not None:
+                self._windows_events.focus()
+            else:
+                self.details_text.focus_set()
 
     def close_details(self) -> None:
         anchor = self.nav.close_details()
@@ -715,17 +762,36 @@ class TimelineWindow:
             return
         event_id, fraction = anchor
         self._render_details()
-        self.tree.focus(event_id)
-        self.tree.selection_set(event_id)
-        self.tree.focus_set()
+        self._show_row(event_id)
+        if self._windows_events is not None:
+            self._windows_events.focus()
+        else:
+            self.tree.focus_set()
         self.tree.update_idletasks()
         self.tree.yview_moveto(fraction)
+        if self._windows_events is not None and self._windows_anchor is not None:
+            self._windows_events.restore_scroll(self._windows_anchor)
+            self._windows_anchor = None
         self._render_preview()
 
     def _show_row(self, event_id: str) -> None:
         self.tree.focus(event_id)
         self.tree.selection_set(event_id)
         self.tree.see(event_id)
+        if self._windows_events is not None:
+            self._windows_events.select(event_id)
+
+    def _on_native_selection(self, event_id: str) -> None:
+        self._show_row(event_id)
+        self.nav.focus_row(event_id)
+        self._render_preview()
+
+    def _on_native_preview(self, event_id: str | None) -> None:
+        if event_id is None:
+            self.nav.leave_list()
+        else:
+            self.nav.hover(event_id)
+        self._render_preview()
 
     # --- Input bindings -----------------------------------------------------------------
 
