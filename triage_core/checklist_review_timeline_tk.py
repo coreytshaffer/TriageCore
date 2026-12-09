@@ -397,7 +397,9 @@ class TimelineWindow:
             )
 
             self._windows_evidence = WindowsEvidence(
-                self.details_text, scale, escape=self._on_escape, back=self._on_back,
+                self.details_text, scale,
+                ensure_visible=self.page.ensure_visible if self.page is not None else None,
+                escape=self._on_escape, back=self._on_back,
             )
             self._windows_events = WindowsEventList(
                 self.tree, scale, frame, evidence=self._windows_evidence,
