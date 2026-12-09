@@ -404,7 +404,8 @@ class WindowsEventList(_NativeControl):
 class WindowsEvidence(_NativeControl):
     """Evidence for the opened event, readable through the native edit control."""
 
-    def __init__(self, widget, scale, *, escape, back) -> None:
+    def __init__(self, widget, scale, *, ensure_visible, escape, back) -> None:
+        self._ensure_visible = ensure_visible
         # WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
         # ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY
         super().__init__(widget, scale, "EDIT", 0x50210844, widget, escape=escape, back=back)
@@ -421,7 +422,14 @@ class WindowsEvidence(_NativeControl):
             _set_text(self.hwnd, text)
             self._text = text
 
+    def _dispatch(self, action: str, value: str | None) -> None:
+        if action == "reveal" and self._ensure_visible is not None and _get_focus() == self.hwnd:
+            self._ensure_visible(self.widget)
+
     def _control_message(self, message: int, wparam: int, _lparam: int) -> bool:
+        if message == _WM_SETFOCUS:
+            # Native edit focus can arrive without the Tk event the page follows.
+            self._pending.append(("reveal", None))
         # Read-only edit controls still support copying unless it is blocked.
         if message in (*_CLIPBOARD_MESSAGES, _WM_CONTEXTMENU):
             return True

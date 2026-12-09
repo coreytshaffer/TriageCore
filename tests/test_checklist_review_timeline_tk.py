@@ -754,6 +754,47 @@ def test_largest_at_the_minimum_window_keeps_lists_details_and_close_reachable(r
         reachable(widget)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows native evidence focus")
+def test_windows_first_tab_reveals_evidence_and_focus_ring_at_largest(root, tmp_path):
+    # Match the CHE-100 fixture reproduced on the published 0e8f56b wheel.
+    case = build_tl02(tmp_path, superseding=2)
+    selected = case["humans"][-1].event_id
+    window = open_window(root, case["store"], run_id=case["run_id"], item_id=cr.ITEM_ID)
+    window.scale.set_size("largest")
+    width, height = window.scale.min_window()
+    root.geometry(f"{width}x{height}")
+    pump(root)
+    assert (root.winfo_width(), root.winfo_height()) == (width, height)
+
+    require_keyboard_focus(root, window.back_button)
+    assert _windows_focus()[1] == window.back_button.hwnd
+    press(window.back_button, "<Tab>")
+    assert _windows_focus()[1] == window._windows_events.hwnd
+    assert window.tree.selection() == (selected,)
+    press(window.tree, "<Return>")
+    assert window.nav.shown_details == selected
+
+    # A single Tab must bring the evidence and its focus ring into view.
+    press(window.tree, "<Tab>")
+    pump(root)
+    evidence = window.details_text
+    assert _windows_focus()[1] == window._windows_evidence.hwnd
+    assert evidence.winfo_ismapped()
+    assert evidence.cget("highlightbackground") == ui.FOCUS
+    ring = int(evidence.cget("highlightthickness"))
+    assert ring > 0
+
+    canvas = window.page.canvas
+    top = evidence.winfo_rooty() - canvas.winfo_rooty()
+    pane_height = evidence.winfo_height()
+    viewport_height = canvas.winfo_height()
+    required_height = min(pane_height, viewport_height)
+    assert -1 <= top and top + required_height <= viewport_height + 1, (
+        f"First Tab left the evidence pane and focus ring outside the page viewport: "
+        f"pane top={top}px, pane height={pane_height}px, viewport height={viewport_height}px"
+    )
+
+
 def test_launch_carries_a_size_and_reports_ready(tl02, monkeypatch):
     seen = []
 
