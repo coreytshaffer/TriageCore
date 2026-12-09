@@ -1227,6 +1227,8 @@ def test_confirmed_resume_creates_fresh_linked_attempt_and_reopens_both_directio
                         "--run", child, "--list")
     assert (code, err) == (0, "")
     assert f"From checkpoint: {tl.checkpoint_command(source)}" in out
+    assert "fresh generation" in reopened.timeline(child).row(view.model.event_id).outcome
+    assert "fresh generation" not in reopened.timeline(parent).row(fixture["model"].event_id).outcome
 
 
 @pytest.mark.parametrize("interrupted", [False, True])

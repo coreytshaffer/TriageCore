@@ -393,6 +393,7 @@ class _Context:
     store: ReviewStore
     view: RunView
     case: Optional[cr.ReviewCase]
+    resume_from: Optional[CheckpointRef]
     case_status: str
     outline: Optional[cr.EvidenceOutline]
     model_tag: str
@@ -508,10 +509,13 @@ def _build_timeline(store: ReviewStore, info: RunInfo, *, checkpoint_id: Optiona
     for event in humans:
         if event.supersedes_event_id:
             superseded_by.setdefault(event.supersedes_event_id, []).append(event.event_id)
+    started = view.started.record
+    source = CheckpointRef.from_record(started.get("resume_from"))
     context = _Context(
         store=store,
         view=view,
         case=case,
+        resume_from=source,
         case_status=case_status,
         outline=outline,
         model_tag=str(model_tag) if model_tag else "unknown",
@@ -541,7 +545,6 @@ def _build_timeline(store: ReviewStore, info: RunInfo, *, checkpoint_id: Optiona
         stage=view.stage,
         decision_brief=f"{decision.source} {decision.finding}" if decision.finding else "none",
     )
-    started = view.started.record
     history = _stage_history(view)
     facts = (
         f"Created: {view.run.created_at}",
@@ -557,7 +560,6 @@ def _build_timeline(store: ReviewStore, info: RunInfo, *, checkpoint_id: Optiona
         ),
         f"Stages reached: {_text(history) if history is not None else 'unknown'}",
     )
-    source = CheckpointRef.from_record(started.get("resume_from"))
     if "resume_from" in started:
         if source is None:
             facts += ("Resumed from checkpoint: unavailable",)
@@ -647,6 +649,8 @@ def _row(event: Event, context: _Context) -> Row:
             f"{event.status}; {finding or 'no finding'}; parse {event.reason_code or 'ok'};"
             f" citations {resolution or 'n/a'}"
         )
+        if context.resume_from is not None:
+            outcome = f"fresh generation; {outcome}"
     elif pair == ("policy", "result"):
         category, stage, actor, advisory = "Policy result (advisory)", "Policy result", f"Policy {record.get('policy_id') or cr.POLICY_ID}", True
         outcome = f"{_field(record, 'finding')}; {_field(record, 'agreement')}; evidence {_field(record, 'evidence_status')}"
@@ -842,9 +846,10 @@ def _details(event: Event, row: Row, context: _Context) -> Details:
         gaps["case"] = context.case_status
         gaps["output"] = output_status
         measurements = _nested(record, "measurements")
+        generation = " (fresh generation)" if context.resume_from is not None else ""
         sections.append(
             Section(
-                f"{row.actor} result (advisory)",
+                f"{row.actor} result (advisory){generation}",
                 (
                     f"Status: {event.status}",
                     f"Finding: {_field(record, 'finding')}",
