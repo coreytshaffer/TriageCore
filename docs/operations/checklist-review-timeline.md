@@ -771,3 +771,10 @@ Compare-Object $before $after
 - `tkinter` is an optional, default-on component of the Windows CPython
   installer. Without it, the window fails closed with
   `timeline_display_unavailable`, and `--list` still works.
+
+## Restore a managed workspace
+
+For eligible Windows checkpoints, Roll back previews and restores registered
+review outputs after confirmation. Use Working review on the reopened run to
+inspect the restored state. The full timeline retains managed-file outcomes
+and the original review history. [Managed workspace setup and recovery](checklist-managed-workspace.md)
