@@ -12,6 +12,35 @@ For the saved-run checks, the operator does not need PowerShell. Double-click
 instruction at a time and brings the same timeline into its own window. See
 [Open TriageCore Review](#open-triagecore-review-the-operator-guide).
 
+## Replay a saved checkpoint and resume locally
+
+In the standalone timeline, select a saved result, human assessment, or
+attempt end and choose **Replay checkpoint**. The checkpoint view includes
+the events through the selected row, the decision recorded at that point,
+and verified evidence or its gap. Use **Back to full timeline** to restore
+the previous selection and scroll position.
+
+```text
+tc checklist-review --store <store> timeline --run <run-id> --checkpoint <event-id>
+tc checklist-review --store <store> timeline --run <run-id> --checkpoint <event-id> --list
+```
+
+**Resume…** shows the source checkpoint, frozen workflow and case, and
+pinned model. Verify that Ollama is local and cloud-disabled and that the
+pinned model is installed before confirming. The confirmation launches the
+separate local Resume command.
+
+```text
+tc checklist-review --store <store> resume --run <run-id> --checkpoint <event-id> --confirm-local-runtime
+```
+
+Resume starts the same saved procedure at the beginning. The new attempt
+records its own outcomes and links back to the selected checkpoint. After
+reopening, **From checkpoint** on the new run opens the historical view,
+and **Resumed attempt** on the checkpoint opens the new run. A stop after
+journaling remains visible as a linked attempt. An interrupted attempt
+retains the stages it saved.
+
 ## Boundary
 
 - **Read-only.** The store is opened only with `ReviewStore.open_readonly()`
@@ -32,10 +61,12 @@ instruction at a time and brings the same timeline into its own window. See
   store is open. Once a read-only store is closed, explicitly or by leaving its
   `with` block, an artifact request fails with the fixed code `store_closed`
   and opens, lists, or reads nothing.
-- **No writes.** The viewer saves no settings, recent-runs list, cache, log,
-  export, or ledger entry. It creates no `.triagecore/` directory.
-- **No network.** The viewer never constructs the model client and makes no
-  connection, including to `127.0.0.1`. It works with Ollama stopped.
+- **Browsing and replay.** The viewer saves no settings, cache, log, export,
+  or ledger entry. Inspection works with Ollama stopped.
+- **Confirmed Resume.** The standalone viewer launches the separate local
+  command only after explicit confirmation. That command writes the linked
+  attempt into the selected review store and uses the existing loopback
+  model endpoints.
 - **No decisions.** The viewer has no review action. Decisions are still
   recorded only by `tc checklist-review review`. Rule, model, and policy rows
   are labelled advisory.

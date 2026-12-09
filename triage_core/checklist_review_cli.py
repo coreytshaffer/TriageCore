@@ -1,25 +1,28 @@
 """``tc checklist-review``: saved document-revision review (CR-138).
 
-``save``, ``run``, and ``review`` are explicit mutations into the named
-``--store``. ``show`` opens an existing store read-only. Errors print closed
+``save``, ``run``, ``review``, and ``resume`` are explicit mutations into the
+named ``--store``. ``show`` and replay read existing stores. Errors print closed
 reason codes only and never echo case text, model text, notes, or paths.
 """
 
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
-from typing import Any, Iterable, Optional, Sequence
+from pathlib import Path
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 from triage_core import checklist_review as cr
 from triage_core.checklist_review import ChecklistReviewError
-from triage_core.checklist_review_local import ReviewModel, run_review
+from triage_core.checklist_review_local import ReviewModel, resume_review, run_review
 from triage_core.checklist_review_store import (
     EVIDENCE_ASSESSMENTS,
     HUMAN_DISPOSITIONS,
     HUMAN_REASON_CODES,
     LABEL_ASSESSMENTS,
     NOTE_LIMIT_BYTES,
+    CheckpointRef,
     Event,
     ReviewStore,
     RunView,
@@ -41,7 +44,7 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
         help="Private local review store directory, outside shared, synced, and version-controlled folders",
     )
     actions = parser.add_subparsers(
-        dest="checklist_review_action", required=True, metavar="{save,run,show,review,timeline}"
+        dest="checklist_review_action", required=True, metavar="{save,run,show,review,timeline,resume}"
     )
 
     save = actions.add_parser("save", help="Freeze the workflow definition under a reference (creates the store if new)")
@@ -79,13 +82,23 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
 
     timeline = actions.add_parser(
         "timeline",
-        help="Open a read-only window over a run's saved events (no model, no writes)",
+        help="Browse saved events and replay checkpoints offline",
     )
     timeline.add_argument("--run", dest="run_id", help="Run ID; opens the run's saved decision and items")
     timeline.add_argument("--item", help=f"Item ID, for example {cr.ITEM_ID}; with --run, opens its timeline")
     timeline.add_argument(
         "--event", dest="event_id", help="Event ID of the run; with --run and --item, focuses and previews that row"
     )
+    timeline.add_argument("--checkpoint", dest="checkpoint_id", help="Replay through the saved event (requires --run)")
+
+    resume = actions.add_parser("resume", help="Start a fresh local review linked to a saved checkpoint")
+    resume.add_argument("--run", required=True, dest="run_id", help="Source run ID")
+    resume.add_argument("--checkpoint", required=True, dest="checkpoint_id", help="Source checkpoint event ID")
+    resume.add_argument(
+        "--confirm-local-runtime", action="store_true",
+        help="Confirm Ollama has cloud features disabled and the pinned model is local",
+    )
+
     timeline.add_argument(
         "--list",
         action="store_true",
@@ -107,6 +120,8 @@ def run(args: argparse.Namespace) -> int:
             return _review(args)
         if action == "timeline":
             return _timeline(args)
+        if action == "resume":
+            return _resume(args)
     except ChecklistReviewError as exc:
         _emit([f"tc: error: checklist-review {action}: {exc.reason_code}"], sys.stderr)
         return EXIT_ERROR
@@ -218,10 +233,23 @@ def _review(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _resume(args: argparse.Namespace) -> int:
+    outcome = resume_review(
+        args.checklist_review_store,
+        CheckpointRef(args.run_id, args.checkpoint_id),
+        model_factory=ReviewModel,
+        confirm_local_runtime=args.confirm_local_runtime,
+    )
+    _emit([f"Resumed run {outcome.run_id}", f"Attempt: {outcome.status}  reason {outcome.reason_code or 'none'}"])
+    return EXIT_OK if outcome.status in ("returned_valid", "returned_invalid") else EXIT_ATTEMPT_STOPPED
+
+
 def _timeline(args: argparse.Namespace) -> int:
     """Read-only inspection (CR-139). The timeline modules load only here."""
     usage = None
-    if args.item is not None and args.run_id is None:
+    if args.checkpoint_id is not None and (args.run_id is None or args.item is not None or args.event_id is not None):
+        usage = "--checkpoint requires --run and selects its own item and event"
+    elif args.item is not None and args.run_id is None:
         usage = "--item requires --run"
     elif args.event_id is not None and (args.run_id is None or args.item is None):
         usage = "--event requires --run and --item"
@@ -233,6 +261,10 @@ def _timeline(args: argparse.Namespace) -> int:
 
     snapshot = timeline.load_snapshot(args.checklist_review_store)
     navigator = timeline.Navigator.enter(snapshot, run_id=args.run_id, item_id=args.item, event_id=args.event_id)
+    if args.checkpoint_id is not None:
+        navigator.open_checkpoint(timeline.load_checkpoint(
+            args.checklist_review_store, CheckpointRef(args.run_id, args.checkpoint_id)
+        ))
     if args.list_only:
         _emit(timeline.render_list(snapshot, navigator))
         return EXIT_OK
@@ -240,7 +272,23 @@ def _timeline(args: argparse.Namespace) -> int:
         from triage_core import checklist_review_timeline_tk as window
     except ImportError:
         raise ChecklistReviewError("timeline_display_unavailable") from None
-    return window.launch(snapshot, navigator)
+    store_path = Path(args.checklist_review_store).absolute()
+    return window.launch(
+        snapshot, navigator,
+        checkpoint_loader=lambda source: timeline.load_checkpoint(store_path, source),
+        resume_launcher=lambda source: _launch_resume(store_path, source),
+    )
+
+
+def _launch_resume(store_path: Path, source: CheckpointRef) -> Callable[[], Optional[int]]:
+    child = subprocess.Popen(
+        [sys.executable, "-E", "-B", "-m", "triage_core.tc_cli", "checklist-review", "--store", str(store_path),
+         "resume", "--run", source.run_id, "--checkpoint", source.event_id, "--confirm-local-runtime"],
+        cwd=Path(__file__).resolve().parent.parent,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return child.poll
 
 
 # --- Rendering --------------------------------------------------------------

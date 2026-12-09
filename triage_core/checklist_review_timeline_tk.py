@@ -29,11 +29,11 @@ from __future__ import annotations
 
 import sys
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from typing import Any, Callable, Optional
 
 from triage_core.checklist_review import ChecklistReviewError
-from triage_core.checklist_review_timeline import ERROR_CODES, Link, Navigator, StoreSnapshot
+from triage_core.checklist_review_timeline import ERROR_CODES, CheckpointRef, Link, Navigator, RunTimeline, StoreSnapshot
 from triage_core.checklist_review_ui_scale import (
     BACKGROUND,
     DEFAULT_SIZE,
@@ -97,6 +97,8 @@ def launch(
     *,
     size: str = DEFAULT_SIZE,
     on_ready: Optional[Callable[["TimelineWindow"], None]] = None,
+    checkpoint_loader: Optional[Callable[[CheckpointRef], RunTimeline]] = None,
+    resume_launcher: Optional[Callable[[CheckpointRef], Callable[[], Optional[int]]]] = None,
 ) -> int:
     """Open the window on the navigator's entry point and run until closed.
 
@@ -110,7 +112,10 @@ def launch(
         raise ChecklistReviewError("timeline_display_unavailable") from None
     try:
         try:
-            window = TimelineWindow(root, snapshot, navigator, scale=UiScale(root, size))
+            window = TimelineWindow(
+                root, snapshot, navigator, scale=UiScale(root, size),
+                checkpoint_loader=checkpoint_loader, resume_launcher=resume_launcher,
+            )
         except tk.TclError:
             raise ChecklistReviewError("timeline_display_unavailable") from None
         if on_ready is not None:
@@ -168,6 +173,8 @@ class TimelineWindow:
         page: Optional[ScrollPage] = None,
         container: Optional[tk.Misc] = None,
         set_title: Optional[Callable[[str], None]] = None,
+        checkpoint_loader: Optional[Callable[[CheckpointRef], RunTimeline]] = None,
+        resume_launcher: Optional[Callable[[CheckpointRef], Callable[[], Optional[int]]]] = None,
     ) -> None:
         self.root = root
         self.snapshot = snapshot
@@ -175,7 +182,7 @@ class TimelineWindow:
         self.standalone = container is None
         self.scale = scale or UiScale(root)
         self.link_buttons: list[tuple[Link, TargetButton]] = []
-        self._filled_timeline: Optional[tuple[str, str]] = None
+        self._filled_timeline: Optional[tuple[str, str, Optional[CheckpointRef]]] = None
         self._opened_marker: Optional[str] = None
         self._pointer: Optional[tuple[int, int]] = None
         self._set_title = set_title or root.title
@@ -184,6 +191,14 @@ class TimelineWindow:
         self._windows_events = None
         self._windows_evidence = None
         self._windows_anchor = None
+        self._checkpoint_loader = checkpoint_loader
+        self._resume_launcher = resume_launcher
+        self._replay_return: Optional[tuple[Navigator, float, Optional[int], Optional[int], float]] = None
+        self._confirming_resume = False
+        self._resume_poll: Optional[Callable[[], Optional[int]]] = None
+        self._resume_timer: Optional[str] = None
+        self._resumed_links: dict[str, TargetButton] = {}
+        self._checkpoint_actions = None
         self.active = True
         self.size_control: Optional[ttk.Frame] = None
 
@@ -214,6 +229,8 @@ class TimelineWindow:
         container.rowconfigure(0, weight=1)
         root.bind("<Escape>", self._on_escape, add="+")
         root.bind("<Alt-Left>", self._on_back, add="+")
+        if resume_launcher is not None:
+            root.bind("<Destroy>", self._stop_resume_poll, add="+")
         self._bold = self.scale.bold
 
         self._build_runs_page()
@@ -234,6 +251,7 @@ class TimelineWindow:
         self._filled_timeline = None
         self._opened_marker = None
         self._windows_anchor = None
+        self._replay_return = None
         self.active = True
         self.render()
 
@@ -320,6 +338,11 @@ class TimelineWindow:
         links.grid(row=4, column=0, sticky="ew")
         self.based_on_button = links.add(scale.button(links, "Based on", self.open_based_on))
         self.policy_button = links.add(scale.button(links, "Policy result", self.open_policy_result))
+        if self._checkpoint_loader is not None:
+            self._run_links = links
+            self.from_checkpoint_button = links.add(
+                scale.accessible_button(links, "From checkpoint", self.open_resume_source), visible=False,
+            )
         ttk.Label(page, text="Checklist items", style="Bold.TLabel").grid(
             row=5, column=0, sticky="w", pady=(scale.px(12), scale.px(2))
         )
@@ -346,6 +369,18 @@ class TimelineWindow:
         self.back_button.grid(row=0, column=0, sticky="w")
         self.timeline_heading = WrapLabel(top, scale, text="", style="Bold.TLabel")
         self.timeline_heading.grid(row=1, column=0, sticky="ew", pady=(scale.px(6), 0))
+        if self._checkpoint_loader is not None:
+            actions = self._checkpoint_actions = FlowRow(top, scale)
+            actions.grid(row=2, column=0, sticky="ew", pady=(scale.px(6), 0))
+            self.replay_checkpoint_button = actions.add(
+                scale.accessible_button(actions, "Replay checkpoint", self.replay_checkpoint), visible=False,
+            )
+            self.resume_checkpoint_button = actions.add(
+                scale.accessible_button(actions, "Resume…", self.resume_checkpoint), visible=False,
+            )
+            self.resume_status = WrapLabel(top, scale, text="", style="Muted.TLabel")
+            self.resume_status.grid(row=3, column=0, sticky="ew")
+            self.resume_status.grid_remove()
 
         left = ttk.Frame(page)
         left.grid(row=1, column=0, sticky="nsew", pady=(scale.px(8), 0))
@@ -548,7 +583,10 @@ class TimelineWindow:
         timeline = self.nav.timeline
         decision = timeline.decision
         self.run_heading.configure(text=f"Run {timeline.run_id}")
-        self.run_facts.configure(text="\n".join(timeline.facts))
+        facts = timeline.facts
+        if timeline.resume_from is not None and self.snapshot.resume_source(timeline.run_id) is None:
+            facts += ("Source checkpoint unavailable.",)
+        self.run_facts.configure(text="\n".join(facts))
         text = f"Saved decision: {decision.text}"
         if decision.based_on:
             text += f"\nBased on: {decision.based_on}"
@@ -556,6 +594,10 @@ class TimelineWindow:
         human = decision.source == "human" and decision.based_on is not None
         self.based_on_button.configure(state="normal" if human else "disabled")
         self.policy_button.configure(state="normal" if decision.source == "policy" else "disabled")
+        if self._checkpoint_loader is not None:
+            self._run_links.set_visible(
+                self.from_checkpoint_button, self.snapshot.resume_source(timeline.run_id) is not None,
+            )
         tree = self.items_tree
         tree.delete(*tree.get_children())
         for item in timeline.items:
@@ -568,7 +610,7 @@ class TimelineWindow:
 
     def _render_timeline(self) -> None:
         timeline = self.nav.timeline
-        key = (timeline.run_id, self.nav.item_focus)
+        key = (timeline.run_id, self.nav.item_focus, timeline.checkpoint)
         tree = self.tree
         if self._filled_timeline != key:
             tree.delete(*tree.get_children())
@@ -585,7 +627,14 @@ class TimelineWindow:
             self._filled_timeline = key
             self._opened_marker = None
             self._fit_columns(tree)
-        self.timeline_heading.configure(text=f"Run {timeline.run_id} · item {self.nav.item_focus}")
+        heading = f"Run {timeline.run_id} · item {self.nav.item_focus}"
+        source = timeline.checkpoint
+        if source is not None:
+            row = timeline.row(source.event_id)
+            heading += f"\nReplay checkpoint {row.seq} · {row.time_text}\nRecorded decision: {timeline.decision.text}"
+        self.timeline_heading.configure(text=heading)
+        self.back_button.configure(text="Back to full timeline (Alt+Left)" if source else "← Back to run (Alt+Left)")
+        self._render_checkpoint_actions()
         if self.nav.row_focus in tree.get_children():
             self._focus_list(tree, self.nav.row_focus)
         self._render_details()
@@ -607,7 +656,34 @@ class TimelineWindow:
     def details_header_text(self) -> str:
         return str(self.details_header.cget("text"))
 
+    def _render_checkpoint_actions(self) -> None:
+        actions = self._checkpoint_actions
+        if actions is None:
+            return
+        timeline = self.nav.timeline
+        source = timeline.checkpoint
+        actions.set_visible(self.replay_checkpoint_button, source is None)
+        actions.set_visible(self.resume_checkpoint_button, source is not None and self._resume_launcher is not None)
+        children = self.snapshot.resumed_attempts(source) if source is not None else ()
+        if children != tuple(self._resumed_links):
+            for button in self._resumed_links.values():
+                actions.items.remove(button)
+                button.destroy()
+            self._resumed_links = {
+                run_id: actions.add(self.scale.accessible_button(
+                    actions, f"Resumed attempt {run_id}", lambda child=run_id: self.open_resumed_attempt(child),
+                ))
+                for run_id in children
+            }
+            actions.refresh()
+        self.resume_checkpoint_button.configure(
+            state="normal" if source is not None and timeline.resume_details and self._resume_poll is None else "disabled"
+        )
+
     def _render_preview(self) -> None:
+        if self._checkpoint_actions is not None and self.nav.level == "timeline":
+            eligible = self.nav.timeline.checkpoint_for(self.nav.row_focus) is not None
+            self.replay_checkpoint_button.configure(state="normal" if eligible else "disabled")
         if self.nav.level != "timeline" or self.nav.preview is None:
             self.preview_var.set("Preview: none")
             return
@@ -718,7 +794,127 @@ class TimelineWindow:
         self.render()
         self.open_details(event_id)
 
+    def replay_checkpoint(self) -> None:
+        source = self.nav.timeline.checkpoint_for(self.nav.row_focus)
+        if source is not None:
+            self._open_checkpoint(source)
+
+    def open_resume_source(self) -> None:
+        source = self.snapshot.resume_source(self.nav.timeline.run_id)
+        if source is not None:
+            self._open_checkpoint(source)
+
+    def _open_checkpoint(self, source: CheckpointRef) -> None:
+        if self._checkpoint_loader is None:
+            return
+        try:
+            replay = self._checkpoint_loader(source)
+            navigator = Navigator(self.snapshot)
+            navigator.open_checkpoint(replay)
+        except ChecklistReviewError as exc:
+            messagebox.showerror("Replay checkpoint", f"Cannot open checkpoint ({callback_code(exc)}).", parent=self.root)
+            return
+
+        previous = self.nav
+        anchor = None
+        if previous.level == "timeline" and previous.run_id == source.run_id and previous.timeline.checkpoint is None:
+            native_scroll = self._windows_events.scroll_anchor() if self._windows_events is not None else None
+            page_scroll = self.page.canvas.yview()[0] if self.page is not None else 0.0
+            anchor = (previous, self.tree.yview()[0], native_scroll, self._windows_anchor, page_scroll)
+        self.show(self.snapshot, navigator)
+        self._replay_return = anchor
+
+    def open_resumed_attempt(self, run_id: str) -> None:
+        self.show(self.snapshot, Navigator.enter(self.snapshot, run_id=run_id))
+
+    def _back_to_full_timeline(self) -> None:
+        saved = self._replay_return
+        if saved is None:
+            navigator = Navigator.enter(
+                self.snapshot, run_id=self.nav.run_id, item_id=self.nav.item_focus,
+                event_id=self.nav.timeline.checkpoint.event_id,
+            )
+            self.show(self.snapshot, navigator)
+            return
+        navigator, scroll, native_scroll, details_anchor, page_scroll = saved
+        self.show(self.snapshot, navigator)
+        self._windows_anchor = details_anchor
+
+        def restore_position():
+            if self.nav is not navigator or not self.active:
+                return
+            self.tree.yview_moveto(scroll)
+            if self._windows_events is not None and native_scroll is not None:
+                self._windows_events.restore_scroll(native_scroll)
+            if self.page is not None:
+                self.page.canvas.yview_moveto(page_scroll)
+
+        self.root.after_idle(restore_position)
+
+    def _show_resume_status(self, message: str) -> None:
+        self.resume_status.configure(text=message)
+        self.resume_status.grid()
+
+    def resume_checkpoint(self) -> None:
+        timeline = self.nav.timeline
+        source = timeline.checkpoint
+        if self._resume_launcher is None or source is None or not timeline.resume_details:
+            return
+        if self._confirming_resume or self._resume_poll is not None:
+            return
+        details = "\n".join(
+            (f"Run {source.run_id}", f"Checkpoint {source.event_id}", *timeline.resume_details)
+        )
+        self._confirming_resume = True
+        try:
+            confirmed = messagebox.askyesno(
+                "Resume from checkpoint",
+                "Start a new attempt from the beginning with the saved inputs?\n\n"
+                f"{details}\n\n"
+                "Confirm that Ollama is local and cloud-disabled and that the pinned model is installed.",
+                parent=self.root, default="no",
+            )
+        finally:
+            self._confirming_resume = False
+        if not confirmed:
+            return
+        try:
+            self._resume_poll = self._resume_launcher(source)
+        except OSError:
+            self._show_resume_status("Could not start Resume.")
+            return
+        self._show_resume_status("Running the linked attempt.")
+        self._render_checkpoint_actions()
+        self._resume_timer = self.root.after(150, self._check_resume)
+
+    def _check_resume(self) -> None:
+        self._resume_timer = None
+        if self._resume_poll is None:
+            return
+        code = self._resume_poll()
+        if code is None:
+            self._resume_timer = self.root.after(150, self._check_resume)
+            return
+        self._resume_poll = None
+        if code == 0:
+            message = "Linked attempt finished. Reopen the timeline to inspect it."
+        elif code == 3:
+            message = "Linked attempt stopped or failed. Reopen the timeline for its saved status."
+        else:
+            message = "Resume could not complete. Reopen the timeline to inspect any saved attempt."
+        self._show_resume_status(message)
+        if self.nav.level == "timeline":
+            self._render_checkpoint_actions()
+
+    def _stop_resume_poll(self, event: Any) -> None:
+        if event.widget is self.root and self._resume_timer is not None:
+            self.root.after_cancel(self._resume_timer)
+            self._resume_timer = None
+
     def go_back(self) -> None:
+        if self.nav.level == "timeline" and self.nav.timeline.checkpoint is not None:
+            self._back_to_full_timeline()
+            return
         if self.nav.level == "runs":
             return
         if self._windows_events is not None and self.nav.level == "timeline":
