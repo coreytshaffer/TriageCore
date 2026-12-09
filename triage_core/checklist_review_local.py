@@ -25,7 +25,7 @@ from typing import Any, Callable, Mapping, Optional
 
 from triage_core import checklist_review as cr
 from triage_core.checklist_review import ChecklistReviewError, ComponentResult, PolicyResult
-from triage_core.checklist_review_store import ReviewStore, StoreError
+from triage_core.checklist_review_store import CheckpointRef, ReviewStore, StoreError
 
 LOOPBACK_HOST = "127.0.0.1"
 LOOPBACK_PORT = 11434
@@ -417,6 +417,46 @@ def _seconds(value: Any) -> Any:
     return "unknown"
 
 
+def resume_review(
+    root: Any,
+    source: CheckpointRef,
+    *,
+    model_factory: Callable[[], ReviewModel],
+    confirm_local_runtime: bool,
+) -> RunOutcome:
+    """Start a fresh live attempt from the verified inputs of a saved checkpoint."""
+    if not confirm_local_runtime:
+        raise ChecklistReviewError("runtime_locality_unconfirmed")
+    with ReviewStore.open_readonly(root) as store:
+        original = store.project_run(source.run_id, checkpoint_id=source.event_id)
+        definition = store.load_definition(original.run.definition_ref)
+        if (
+            original.run.definition_digest != definition.digest
+            or original.started.record.get("definition_digest") != definition.digest
+        ):
+            raise StoreError("checkpoint_input_mismatch")
+        ref = original.started.artifacts.get("case")
+        if ref is None:
+            raise StoreError("checkpoint_evidence_missing")
+        case_record = original.started.record.get("case")
+        if not isinstance(case_record, Mapping) or case_record.get("sha256") != ref.sha256:
+            raise StoreError("checkpoint_input_mismatch")
+        case = store.read_artifact(ref)
+        if case.status != "verified" or case.data is None:
+            raise StoreError(f"checkpoint_{case.status}")
+        store.verify_definition_templates(definition)
+
+    with ReviewStore.open(root) as store:
+        return run_review(
+            store,
+            workflow_ref=definition.ref,
+            case_bytes=case.data,
+            model=model_factory(),
+            confirm_local_runtime=True,
+            resume_from=source,
+        )
+
+
 def run_review(
     store: ReviewStore,
     *,
@@ -426,6 +466,7 @@ def run_review(
     confirm_local_runtime: bool = False,
     clock: Optional[Any] = None,
     refers_to: Optional[str] = None,
+    resume_from: Optional[CheckpointRef] = None,
 ) -> RunOutcome:
     """Run one saved review on one case, recording every stage reached.
 
@@ -457,6 +498,7 @@ def run_review(
         runtime_confirmation=confirmation,
         case_bytes=case_bytes if case_within_limit else None,
         case_size=len(case_bytes),
+        resume_from=resume_from,
     )
     run_id = started.run_id
     stages = ["attempt"]

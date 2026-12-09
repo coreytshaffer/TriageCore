@@ -215,6 +215,39 @@ class Event:
     artifacts: Mapping[str, ArtifactRef]
 
 
+def is_checkpoint(step: str, kind: str) -> bool:
+    return (
+        (step in RESULT_STEPS and kind == "result")
+        or (step, kind) in {("human", "assessment"), ("attempt", "finished")}
+    )
+
+
+@dataclass(frozen=True)
+class CheckpointRef:
+    run_id: str
+    event_id: str
+
+    def to_record(self) -> dict[str, Any]:
+        return {"version": 1, "run_id": self.run_id, "event_id": self.event_id}
+
+    @classmethod
+    def from_record(cls, value: Any) -> Optional[CheckpointRef]:
+        if not isinstance(value, Mapping) or set(value) != {"version", "run_id", "event_id"}:
+            return None
+        if type(value["version"]) is not int or value["version"] != 1:
+            return None
+        ids = (value["run_id"], value["event_id"])
+        for identifier in ids:
+            if not isinstance(identifier, str) or len(identifier) != 36:
+                return None
+            try:
+                if str(uuid.UUID(identifier)) != identifier:
+                    return None
+            except ValueError:
+                return None
+        return cls(*ids)
+
+
 @dataclass(frozen=True)
 class RunView:
     """Projection of a run over its ordered events."""
@@ -616,6 +649,7 @@ class ReviewStore:
         runtime_confirmation: str,
         case_bytes: Optional[bytes],
         case_size: Optional[int] = None,
+        resume_from: Optional[CheckpointRef] = None,
     ) -> Event:
         """Create a run and its ``attempt/started`` event before any network I/O."""
         self._require_writable()
@@ -640,6 +674,24 @@ class ReviewStore:
                 "stored": case_bytes is not None,
             },
         }
+        if resume_from is not None:
+            if origin != "live" or runtime_confirmation != "confirmed":
+                raise StoreError("runtime_locality_unconfirmed")
+            original = self.project_run(resume_from.run_id, checkpoint_id=resume_from.event_id)
+            saved_case = original.started.artifacts.get("case")
+            case_record = original.started.record.get("case")
+            if (
+                original.run.definition_ref != definition.ref
+                or original.run.definition_digest != definition.digest
+                or original.started.record.get("definition_digest") != definition.digest
+                or saved_case is None
+                or not isinstance(case_record, Mapping)
+                or case_record.get("sha256") != saved_case.sha256
+                or record["case"]["sha256"] != saved_case.sha256
+            ):
+                raise StoreError("checkpoint_input_mismatch")
+            record["resume_from"] = resume_from.to_record()
+
         run = RunInfo(_new_id(), definition.ref, definition.digest, origin, _stamp(self._now()))
         artifacts = {"case": (case_bytes, "case")} if case_bytes is not None else None
         return self._append(
@@ -808,9 +860,19 @@ class ReviewStore:
         ).fetchall()
         return [RunInfo(*row) for row in rows]
 
-    def list_events(self, run_id: str) -> list[Event]:
+    def list_events(self, run_id: str, *, checkpoint_id: Optional[str] = None) -> list[Event]:
+        where = "run_id = ?"
+        params = (run_id,)
+        if checkpoint_id is not None:
+            checkpoint = self._event(checkpoint_id)
+            if checkpoint is None or checkpoint.run_id != run_id:
+                raise StoreError("checkpoint_unknown")
+            if not is_checkpoint(checkpoint.step, checkpoint.kind):
+                raise StoreError("checkpoint_ineligible")
+            where += " AND seq <= ?"
+            params = (run_id, checkpoint.seq)
         rows = self._connection.execute(
-            f"SELECT {self._EVENT_COLUMNS} FROM events WHERE run_id = ? ORDER BY seq", (run_id,)
+            f"SELECT {self._EVENT_COLUMNS} FROM events WHERE {where} ORDER BY seq", params
         ).fetchall()
         return [self._event_from_row(row) for row in rows]
 
@@ -932,9 +994,9 @@ class ReviewStore:
 
     # --- Projections and summaries ------------------------------------------
 
-    def project_run(self, run_id: str) -> RunView:
+    def project_run(self, run_id: str, *, checkpoint_id: Optional[str] = None) -> RunView:
         run = self.get_run(run_id)
-        events = tuple(self.list_events(run_id))
+        events = tuple(self.list_events(run_id, checkpoint_id=checkpoint_id))
         if not events or (events[0].step, events[0].kind) != ("attempt", "started"):
             raise StoreError("run_incomplete")
 

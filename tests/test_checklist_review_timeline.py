@@ -286,7 +286,7 @@ def launches(monkeypatch):
     """Replace the window launcher; record what the CLI would display."""
     calls = []
 
-    def fake_launch(snapshot, navigator):
+    def fake_launch(snapshot, navigator, **_actions):
         calls.append((snapshot, navigator))
         return 0
 
@@ -1056,14 +1056,15 @@ def test_list_works_in_a_process_where_tkinter_cannot_be_imported(tl02, tmp_path
 def test_timeline_is_registered_under_checklist_review_and_listed_in_the_parent_usage(monkeypatch, capsys):
     code, out, _ = tc(monkeypatch, capsys, "checklist-review", "--help")
     assert code == 0
-    assert "{save,run,show,review,timeline}" in out
+    assert "{save,run,show,review,timeline,resume}" in out
     code, out, _ = tc(monkeypatch, capsys, "checklist-review", "--store", "x", "timeline", "--help")
     assert code == 0
-    for flag in ("--run", "--item", "--event", "--list"):
+    for flag in ("--run", "--item", "--event", "--checkpoint", "--list"):
         assert flag in out
     expected = {
         "save": ("--workflow", "--model", "--model-digest"),
         "run": ("--workflow", "--case", "--confirm-local-runtime"),
+        "resume": ("--run", "--checkpoint", "--confirm-local-runtime"),
         "show": ("--run", "--item", "--evidence"),
         "review": ("--target", "--finding", "--disposition", "--supersedes", "--note-file", "--active-seconds"),
     }
@@ -1150,3 +1151,144 @@ def test_a_refused_nested_artifact_reads_as_missing_in_the_snapshot_and_list(tl0
     assert code == 0, err
     assert "[evidence_missing]" in out and CASE_SENTINEL not in out and NOTE_SENTINEL not in out
     assert not double.was_read(_artifact_file(store, case_ref))
+
+
+# --- Historical checkpoint and linked local attempt -------------------------------
+
+
+def test_checkpoint_replay_reads_only_committed_prefix(tmp_path, connection_attempts, monkeypatch, capsys):
+    fixture = build_tl02(tmp_path, superseding=2)
+    parent = fixture["run_id"]
+    policy = fixture["events"][("policy", "result")]
+    first, later, final = fixture["humans"]
+    before = store_snapshot(fixture["store"])
+    for event, decision in ((policy, policy), (first, first), (later, later)):
+        ref = tl.CheckpointRef(parent, event.event_id)
+        view = tl.load_checkpoint(fixture["store"], ref)
+        assert view.decision.event_id == decision.event_id
+        assert view.rows[-1].event_id == event.event_id
+        assert all(row.seq <= event.seq for row in view.rows)
+        code, out, err = tc(monkeypatch, capsys, "checklist-review", "--store", fixture["store"],
+                            "timeline", "--run", parent, "--checkpoint", event.event_id, "--list")
+        assert (code, err) == (0, "")
+        assert "Replay checkpoint" in out and event.event_id in out
+        assert final.event_id not in out
+        assert NOTE_SENTINEL not in out
+    assert tl.load_snapshot(fixture["store"]).timeline(parent).decision.event_id == final.event_id
+    assert connection_attempts == []
+    assert store_snapshot(fixture["store"]) == before
+
+
+def test_confirmed_resume_creates_fresh_linked_attempt_and_reopens_both_directions(tmp_path, monkeypatch, capsys):
+    fixture = build_tl02(tmp_path, superseding=1)
+    store_path, parent = fixture["store"], fixture["run_id"]
+    checkpoint = fixture["humans"][0].event_id
+    with ReviewStore.open_readonly(store_path) as store:
+        original = tuple(store.list_events(parent))
+        original_case = original[0].artifacts["case"].sha256
+    resumed = OfflineModel(SEALED_REPLY, label=None, refers_to=None)
+    original_preflight = resumed.preflight
+    starts = []
+
+    def preflight(tag, digest):
+        with ReviewStore.open_readonly(store_path) as store:
+            child, = (run for run in store.list_runs() if run.run_id != parent)
+            started, rule = store.list_events(child.run_id)
+            assert (started.step, started.kind) == ("attempt", "started")
+            assert (rule.step, rule.kind) == ("rule", "result")
+            assert started.record["resume_from"]["event_id"] == checkpoint
+            starts.append(child.run_id)
+        return original_preflight(tag, digest)
+
+    monkeypatch.setattr(resumed, "preflight", preflight)
+    monkeypatch.setattr(cli, "ReviewModel", lambda: resumed)
+    args = ("checklist-review", "--store", store_path, "resume", "--run", parent, "--checkpoint", checkpoint)
+    code, _, err = tc(monkeypatch, capsys, *args)
+    assert code != 0 and "runtime_locality_unconfirmed" in err
+    assert starts == [] and resumed.chats == 0
+    code, out, err = tc(monkeypatch, capsys, *args, "--confirm-local-runtime")
+    assert (code, err) == (0, "")
+    child, = starts
+    assert child in out and resumed.chats == 1
+    with ReviewStore.open_readonly(store_path) as store:
+        assert tuple(store.list_events(parent)) == original
+        view = store.project_run(child)
+        assert view.run.origin == "live" and view.human == ()
+        assert [event.step for event in view.events] == ["attempt", "rule", "model", "model", "model", "policy", "attempt"]
+        assert view.started.artifacts["case"].sha256 == original_case
+        assert view.model.event_id != fixture["model"].event_id
+    reopened = tl.load_snapshot(store_path)
+    source = tl.CheckpointRef(parent, checkpoint)
+    assert reopened.timeline(child).resume_from == source
+    assert reopened.resumed_attempts(source) == (child,)
+    assert reopened.timeline(parent).decision.event_id == fixture["humans"][-1].event_id
+    assert tl.load_checkpoint(store_path, source).decision.event_id == checkpoint
+    code, out, err = tc(monkeypatch, capsys, "checklist-review", "--store", store_path, "timeline",
+                        "--run", child, "--list")
+    assert (code, err) == (0, "")
+    assert f"From checkpoint: {tl.checkpoint_command(source)}" in out
+    assert "fresh generation" in reopened.timeline(child).row(view.model.event_id).outcome
+    assert "fresh generation" not in reopened.timeline(parent).row(fixture["model"].event_id).outcome
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_resume_keeps_stopped_or_interrupted_child_linked(tmp_path, monkeypatch, capsys, interrupted):
+    fixture = build_tl02(tmp_path)
+    store_path, parent = fixture["store"], fixture["run_id"]
+    checkpoint = fixture["humans"][0].event_id
+    resumed = OfflineModel(
+        SEALED_REPLY, label=None, refers_to=None,
+        preflight=local.PreflightResult("stopped", "model_not_installed", "observed"),
+    )
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    if interrupted:
+        monkeypatch.setattr(resumed, "preflight", interrupt)
+    monkeypatch.setattr(cli, "ReviewModel", lambda: resumed)
+    args = ("checklist-review", "--store", store_path, "resume", "--run", parent, "--checkpoint",
+            checkpoint, "--confirm-local-runtime")
+    with ReviewStore.open_readonly(store_path) as store:
+        baseline = tuple(store.list_events(parent))
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            tc(monkeypatch, capsys, *args)
+    else:
+        code, out, err = tc(monkeypatch, capsys, *args)
+        assert (code, err) == (3, "")
+        assert "model_not_installed" in out
+
+    snapshot = tl.load_snapshot(store_path)
+    source = tl.CheckpointRef(parent, checkpoint)
+    child, = snapshot.resumed_attempts(source)
+    assert snapshot.resume_source(child) == source
+    assert snapshot.timeline(child).summary.attempt_status == ("incomplete" if interrupted else "stopped")
+    with ReviewStore.open_readonly(store_path) as store:
+        view = store.project_run(child)
+        assert view.request is None and view.model is None
+        assert tuple(store.list_events(parent)) == baseline
+    assert resumed.chats == 0
+
+
+def test_resume_rejects_wrong_run_and_missing_case_before_a_model_call(tmp_path, monkeypatch, capsys):
+    fixture = build_tl02(tmp_path)
+    store_path, parent = fixture["store"], fixture["run_id"]
+    checkpoint = fixture["humans"][0].event_id
+    other = add_run(store_path, "DC-02", OfflineModel(SEALED_REPLY, label=None, refers_to=None))["run_id"]
+
+    def unexpected():
+        pytest.fail("Resume reached the model path with an invalid checkpoint or input")
+
+    monkeypatch.setattr(cli, "ReviewModel", unexpected)
+    prefix = ("checklist-review", "--store", store_path, "resume", "--checkpoint", checkpoint,
+              "--confirm-local-runtime", "--run")
+    code, _, err = tc(monkeypatch, capsys, *prefix, other)
+    assert code == 1 and "checkpoint_unknown" in err
+    with ReviewStore.open_readonly(store_path) as store:
+        view = store.project_run(parent)
+        artifact_path(store_path, view.started.artifacts["case"].sha256).unlink()
+    before = store_snapshot(store_path)
+    code, _, err = tc(monkeypatch, capsys, *prefix, parent)
+    assert code == 1 and "evidence_missing" in err
+    assert store_snapshot(store_path) == before

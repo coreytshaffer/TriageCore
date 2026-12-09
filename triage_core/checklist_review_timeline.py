@@ -29,7 +29,9 @@ from triage_core.checklist_review_cli import (
     _load_case,
     _overall_text,
 )
-from triage_core.checklist_review_store import Event, ReviewStore, RunInfo, RunView, StoreError
+from triage_core.checklist_review_store import (
+    CheckpointRef, Event, ReviewStore, RunInfo, RunView, StoreError, is_checkpoint,
+)
 
 ERROR_CODES = (
     "store_missing",
@@ -38,6 +40,8 @@ ERROR_CODES = (
     "run_unknown",
     "item_unknown",
     "timeline_event_unknown",
+    "checkpoint_unknown",
+    "checkpoint_ineligible",
     "timeline_display_unavailable",
 )
 PIPELINE = (
@@ -97,6 +101,10 @@ def _origin_text(record: Mapping[str, Any]) -> str:
     if record.get("refers_to"):
         text += f" (refers to {record['refers_to']})"
     return text
+
+
+def checkpoint_command(source: CheckpointRef) -> str:
+    return f"{open_command(source.run_id)} --checkpoint {source.event_id}"
 
 
 def open_command(run_id: str, item_id: Optional[str] = None, event_id: Optional[str] = None) -> str:
@@ -244,6 +252,10 @@ class RunTimeline:
         rows: tuple[Row, ...],
         details: Mapping[str, Details],
         facts: tuple[str, ...],
+        *,
+        checkpoint: Optional[CheckpointRef] = None,
+        resume_from: Optional[CheckpointRef] = None,
+        resume_details: tuple[str, ...] = (),
     ) -> None:
         self.run_id = summary.run_id
         self.summary = summary
@@ -251,6 +263,9 @@ class RunTimeline:
         self.items = items
         self.rows = rows
         self.facts = facts
+        self.checkpoint = checkpoint
+        self.resume_from = resume_from
+        self.resume_details = resume_details
         self._details = dict(details)
         self._index = {row.event_id: position for position, row in enumerate(rows)}
 
@@ -266,6 +281,13 @@ class RunTimeline:
     def details_for(self, event_id: str) -> Details:
         self.row(event_id)
         return self._details[event_id]
+
+    def checkpoint_for(self, event_id: Optional[str]) -> Optional[CheckpointRef]:
+        if event_id in self._index:
+            row = self.row(event_id)
+            if is_checkpoint(row.step, row.kind):
+                return CheckpointRef(self.run_id, row.event_id)
+        return None
 
     def default_focus(self, item_id: Optional[str]) -> Optional[str]:
         """The effective human event, else the policy result, else the last
@@ -299,6 +321,17 @@ class StoreSnapshot:
             raise ChecklistReviewError(self._errors[run_id])
         raise ChecklistReviewError("run_unknown")
 
+    def resume_source(self, run_id: str) -> Optional[CheckpointRef]:
+        child = self.timeline(run_id)
+        source = child.resume_from
+        if source is None or source.run_id == run_id:
+            return None
+        parent = self._timelines.get(source.run_id)
+        return source if parent is not None and parent.checkpoint_for(source.event_id) == source else None
+
+    def resumed_attempts(self, source: CheckpointRef) -> tuple[str, ...]:
+        return tuple(run_id for run_id in self._timelines if self.resume_source(run_id) == source)
+
 
 # --- Loading ------------------------------------------------------------------------
 
@@ -324,6 +357,14 @@ def load_snapshot(root: Any) -> StoreSnapshot:
             summaries.append(timeline.summary)
             timelines[info.run_id] = timeline
     return StoreSnapshot(summaries, timelines)
+
+
+def load_checkpoint(root: Any, source: CheckpointRef) -> RunTimeline:
+    with ReviewStore.open_readonly(root) as store:
+        try:
+            return _build_timeline(store, store.get_run(source.run_id), checkpoint_id=source.event_id)
+        except (sqlite3.Error, KeyError, TypeError, ValueError, AttributeError):
+            raise ChecklistReviewError("store_unreadable") from None
 
 
 def _approved_code(code: str) -> str:
@@ -352,6 +393,7 @@ class _Context:
     store: ReviewStore
     view: RunView
     case: Optional[cr.ReviewCase]
+    resume_from: Optional[CheckpointRef]
     case_status: str
     outline: Optional[cr.EvidenceOutline]
     model_tag: str
@@ -361,12 +403,12 @@ class _Context:
     superseded_by: Mapping[str, tuple[str, ...]]
 
 
-def _tolerant_projection(store: ReviewStore, run_id: str) -> RunView:
+def _tolerant_projection(store: ReviewStore, run_id: str, checkpoint_id: Optional[str] = None) -> RunView:
     """``ReviewStore.project_run()`` with absent or malformed record keys read
     as ``unknown`` instead of raising, so an incomplete saved record still
     opens. On intact records it returns the same ``RunView``."""
     run = store.get_run(run_id)
-    events = tuple(store.list_events(run_id))
+    events = tuple(store.list_events(run_id, checkpoint_id=checkpoint_id))
     if not events or (events[0].step, events[0].kind) != ("attempt", "started"):
         raise StoreError("run_incomplete")
 
@@ -439,11 +481,11 @@ def _stage_history(view: RunView) -> Optional[list]:
     return history if isinstance(history, list) else None
 
 
-def _build_timeline(store: ReviewStore, info: RunInfo) -> RunTimeline:
+def _build_timeline(store: ReviewStore, info: RunInfo, *, checkpoint_id: Optional[str] = None) -> RunTimeline:
     try:
-        view = store.project_run(info.run_id)
+        view = store.project_run(info.run_id, checkpoint_id=checkpoint_id)
     except (KeyError, TypeError):
-        view = _tolerant_projection(store, info.run_id)
+        view = _tolerant_projection(store, info.run_id, checkpoint_id)
     definition = None
     try:
         definition = store.load_definition(view.run.definition_ref)
@@ -467,10 +509,13 @@ def _build_timeline(store: ReviewStore, info: RunInfo) -> RunTimeline:
     for event in humans:
         if event.supersedes_event_id:
             superseded_by.setdefault(event.supersedes_event_id, []).append(event.event_id)
+    started = view.started.record
+    source = CheckpointRef.from_record(started.get("resume_from"))
     context = _Context(
         store=store,
         view=view,
         case=case,
+        resume_from=source,
         case_status=case_status,
         outline=outline,
         model_tag=str(model_tag) if model_tag else "unknown",
@@ -500,7 +545,6 @@ def _build_timeline(store: ReviewStore, info: RunInfo) -> RunTimeline:
         stage=view.stage,
         decision_brief=f"{decision.source} {decision.finding}" if decision.finding else "none",
     )
-    started = view.started.record
     history = _stage_history(view)
     facts = (
         f"Created: {view.run.created_at}",
@@ -509,10 +553,32 @@ def _build_timeline(store: ReviewStore, info: RunInfo) -> RunTimeline:
         f"Model: {context.model_tag}  expected digest {_text(profile.get('expected_digest')) if profile else 'unknown'}",
         f"Runtime confirmation: {_field(started, 'runtime_confirmation')}",
         f"Case: {summary.case_id}  sha256 {_field(_nested(started, 'case'), 'sha256')}  [{case_status}]",
-        f"Attempt: {view.attempt_status}  reason {view.attempt_reason or 'none'}  stage {view.stage or 'none'}",
+        (
+            "Attempt: no completion recorded through this checkpoint"
+            if checkpoint_id is not None and view.finished is None
+            else f"Attempt: {view.attempt_status}  reason {view.attempt_reason or 'none'}  stage {view.stage or 'none'}"
+        ),
         f"Stages reached: {_text(history) if history is not None else 'unknown'}",
     )
-    return RunTimeline(summary, decision, tuple(items), tuple(rows), details, facts)
+    if "resume_from" in started:
+        if source is None:
+            facts += ("Resumed from checkpoint: unavailable",)
+        else:
+            facts += (f"Fresh attempt from checkpoint {source.event_id} of run {source.run_id}",)
+    resume_details = ()
+    if case_status == "verified" and definition is not None and model_tag:
+        settings = _nested(profile, "request_settings")
+        resume_details = (
+            f"Workflow {definition.ref} ({definition.digest})",
+            f"Case {summary.case_id} ({_field(_nested(started, 'case'), 'sha256')})",
+            f"Local model {model_tag} ({_field(profile, 'expected_digest')})",
+            f"Settings {_text(settings)}",
+        )
+    checkpoint = CheckpointRef(info.run_id, checkpoint_id) if checkpoint_id is not None else None
+    return RunTimeline(
+        summary, decision, tuple(items), tuple(rows), details, facts,
+        checkpoint=checkpoint, resume_from=source, resume_details=resume_details,
+    )
 
 
 def _decision(view: RunView) -> Decision:
@@ -583,6 +649,8 @@ def _row(event: Event, context: _Context) -> Row:
             f"{event.status}; {finding or 'no finding'}; parse {event.reason_code or 'ok'};"
             f" citations {resolution or 'n/a'}"
         )
+        if context.resume_from is not None:
+            outcome = f"fresh generation; {outcome}"
     elif pair == ("policy", "result"):
         category, stage, actor, advisory = "Policy result (advisory)", "Policy result", f"Policy {record.get('policy_id') or cr.POLICY_ID}", True
         outcome = f"{_field(record, 'finding')}; {_field(record, 'agreement')}; evidence {_field(record, 'evidence_status')}"
@@ -778,9 +846,10 @@ def _details(event: Event, row: Row, context: _Context) -> Details:
         gaps["case"] = context.case_status
         gaps["output"] = output_status
         measurements = _nested(record, "measurements")
+        generation = " (fresh generation)" if context.resume_from is not None else ""
         sections.append(
             Section(
-                f"{row.actor} result (advisory)",
+                f"{row.actor} result (advisory){generation}",
                 (
                     f"Status: {event.status}",
                     f"Finding: {_field(record, 'finding')}",
@@ -941,6 +1010,7 @@ class Navigator:
         self.row_focus: Optional[str] = None
         self.preview: Optional[str] = None
         self._details: list[str] = []
+        self._replay: Optional[RunTimeline] = None
         self._anchor: Optional[tuple[str, float]] = None
 
     @classmethod
@@ -964,7 +1034,19 @@ class Navigator:
 
     @property
     def timeline(self) -> RunTimeline:
-        return self.snapshot.timeline(self.run_id)
+        return self._replay if self._replay is not None else self.snapshot.timeline(self.run_id)
+
+    def open_checkpoint(self, view: RunTimeline) -> None:
+        source = view.checkpoint
+        if source is None:
+            raise ChecklistReviewError("checkpoint_unknown")
+        self.open_run(source.run_id)
+        self._replay = view
+        item = view.row(source.event_id).item_id or (view.items[0] if view.items else None)
+        if item is None:
+            raise ChecklistReviewError("item_unknown")
+        self.open_item(item)
+        self.focus_row(source.event_id)
 
     @property
     def shown_details(self) -> Optional[str]:
@@ -991,6 +1073,7 @@ class Navigator:
 
     def open_run(self, run_id: str) -> None:
         timeline = self.snapshot.timeline(run_id)
+        self._replay = None
         if self.run_id != run_id or self.item_focus not in timeline.items:
             self.item_focus = timeline.items[0] if timeline.items else None
         self.level = "run"
@@ -1022,7 +1105,9 @@ class Navigator:
         self.focus_row(event_id)
 
     def back(self) -> None:
-        if self.level == "timeline":
+        if self._replay is not None:
+            self.open_run(self._replay.run_id)
+        elif self.level == "timeline":
             self.level = "run"
             self._clear_timeline()
         elif self.level == "run":
@@ -1092,8 +1177,17 @@ def render_list(snapshot: StoreSnapshot, navigator: Navigator) -> list[str]:
         lines.append(f"Open a run: {COMMAND} --store {STORE_PLACEHOLDER} timeline --run <run-id>")
         return lines
 
-    timeline = snapshot.timeline(navigator.run_id)
+    timeline = navigator.timeline
+    if timeline.checkpoint is not None:
+        checkpoint = timeline.row(timeline.checkpoint.event_id)
+        lines.append(f"Replay checkpoint #{checkpoint.seq} {checkpoint.event_id} at {checkpoint.recorded_at}")
+        lines.extend(f"  Resumed attempt: {run_id}" for run_id in snapshot.resumed_attempts(timeline.checkpoint))
     decision = timeline.decision
+    source = snapshot.resume_source(timeline.run_id)
+    if source is not None:
+        lines.append(f"From checkpoint: {checkpoint_command(source)}")
+    elif timeline.resume_from is not None:
+        lines.append("From checkpoint: unavailable")
     lines.append(f"Run {timeline.run_id}")
     lines += [f"  {fact}" for fact in timeline.facts]
     lines.append(f"Saved decision: {decision.text}")
@@ -1115,7 +1209,9 @@ def render_list(snapshot: StoreSnapshot, navigator: Navigator) -> list[str]:
         if row.links:
             line += "  links: " + "; ".join(f"{link.label.lower()} {link.event_id}" for link in row.links)
         lines.append(line)
-    if item is not None:
+    if timeline.checkpoint is not None:
+        lines.append(f"Open: {checkpoint_command(timeline.checkpoint)}")
+    elif item is not None:
         lines.append(f"Open: {open_command(timeline.run_id, item, focus)}")
     else:
         lines.append(f"Open: {open_command(timeline.run_id)}")

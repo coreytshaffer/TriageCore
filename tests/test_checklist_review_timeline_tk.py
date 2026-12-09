@@ -795,6 +795,51 @@ def test_windows_first_tab_reveals_evidence_and_focus_ring_at_largest(root, tmp_
     )
 
 
+def test_checkpoint_controls_prepare_confirm_and_return_to_original_row(root, tl02s, monkeypatch):
+    snapshot = tl.load_snapshot(tl02s["store"])
+    run_id = tl02s["run_id"]
+    selected = tl02s["humans"][0].event_id
+    source = tl.CheckpointRef(run_id, selected)
+    navigator = tl.Navigator.enter(snapshot, run_id=run_id, item_id=cr.ITEM_ID, event_id=selected)
+    launches = []
+
+    def launch_resume(checkpoint):
+        launches.append(checkpoint)
+        return lambda: None
+
+    window = tkview.TimelineWindow(
+        root, snapshot, navigator, checkpoint_loader=lambda ref: tl.load_checkpoint(tl02s["store"], ref),
+        resume_launcher=launch_resume,
+    )
+    pump(root)
+    previous_scroll = window.tree.yview()[0]
+    window.replay_checkpoint_button.invoke()
+    pump(root)
+    assert window.nav.timeline.checkpoint == source
+    assert window.nav.timeline.decision.event_id == selected
+    assert window.nav.timeline.rows[-1].event_id == selected
+    assert not launches
+
+    monkeypatch.setattr(tkview.messagebox, "askyesno", lambda *args, **kwargs: False)
+    window.resume_checkpoint_button.invoke()
+    assert not launches
+    def confirm_with_queued_activation(*args, **kwargs):
+        assert kwargs["default"] == "no"
+        window.resume_checkpoint_button.invoke()
+        return True
+
+    monkeypatch.setattr(tkview.messagebox, "askyesno", confirm_with_queued_activation)
+    window.resume_checkpoint_button.invoke()
+    window.resume_checkpoint_button.invoke()
+    assert launches == [source]
+
+    window.go_back()
+    pump(root)
+    assert window.nav.timeline.checkpoint is None
+    assert window.tree.selection() == (selected,) and window.tree.focus() == selected
+    assert window.tree.yview()[0] == pytest.approx(previous_scroll)
+
+
 def test_launch_carries_a_size_and_reports_ready(tl02, monkeypatch):
     seen = []
 
@@ -960,6 +1005,8 @@ def test_window_launch_makes_no_connection_attempt_and_leaves_the_store_unchange
 
 
 APPROVED_CODES = {
+    "checkpoint_ineligible",
+    "checkpoint_unknown",
     "store_missing",
     "store_unreadable",
     "store_schema_unsupported",
@@ -983,6 +1030,8 @@ def test_failed_callbacks_report_one_approved_code_and_nothing_else(root, tl02, 
 
     for exc in (
         cr.ChecklistReviewError("timeline_event_unknown"),
+        cr.ChecklistReviewError("checkpoint_ineligible"),
+        cr.ChecklistReviewError("checkpoint_unknown"),
         ValueError(f"{NOTE_SENTINEL} {store_path}"),
         cr.ChecklistReviewError("run_incomplete"),
     ):
@@ -991,6 +1040,8 @@ def test_failed_callbacks_report_one_approved_code_and_nothing_else(root, tl02, 
     err = capsys.readouterr().err
     assert err.splitlines() == [
         "tc: error: checklist-review timeline: timeline_event_unknown",
+        "tc: error: checklist-review timeline: checkpoint_ineligible",
+        "tc: error: checklist-review timeline: checkpoint_unknown",
         "tc: error: checklist-review timeline: timeline_display_unavailable",
         "tc: error: checklist-review timeline: timeline_display_unavailable",
     ]
