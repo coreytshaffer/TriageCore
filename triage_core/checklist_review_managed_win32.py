@@ -13,7 +13,6 @@ from pathlib import Path
 import struct
 
 from triage_core import checklist_review_readonly as readonly
-from triage_core import mediated_executor_win32 as win
 from triage_core import public_export_staging as storage
 from triage_core.checklist_review import ChecklistReviewError
 
@@ -24,7 +23,12 @@ SLOTS = {
 }
 MAX_BYTES = 64 * 1024
 _LOCAL_APPDATA = "f1b32785-6fba-4fcf-9d55-7b8e7f157091"
+_READ = 0x80000000
+_WRITE = 0x40000000
 _DELETE = 0x00010000
+_OPEN_EXISTING = 3
+_CREATE_NEW = 1
+_FILE_NOT_FOUND = 2
 _FILE_DISPOSITION_INFO = 4
 _FILE_STREAM_INFO = 7
 
@@ -43,6 +47,10 @@ def _native():
         ("GetFileInformationByHandleEx", (handle, ctypes.c_int, pointer, number), flag),
         ("SetFileInformationByHandle", (handle, ctypes.c_int, pointer, number), flag),
         ("SetEndOfFile", (handle,), flag),
+        ("SetFilePointerEx", (handle, ctypes.c_longlong, pointer, number), flag),
+        ("ReadFile", (handle, pointer, number, pointer, pointer), flag),
+        ("WriteFile", (handle, pointer, number, pointer, pointer), flag),
+        ("FlushFileBuffers", (handle,), flag),
         ("CreateMutexW", (pointer, flag, wintypes.LPCWSTR), handle),
         ("WaitForSingleObject", (handle, number), number),
         ("ReleaseMutex", (handle,), flag),
@@ -70,12 +78,12 @@ def open_workspace(path, store_root):
             # Request directory add-file access during preflight, even if the
             # expected name is absent. Keep this directory and its parents pinned.
             with _workspace_handle(path) as handle:
-                security = _check_security(win.capture_security(handle))
-                yield Workspace(Path(win.final_path(handle)), list(storage._identity(handle)),
+                security = _check_security(handle)
+                yield Workspace(_final_path(handle), list(storage._identity(handle)),
                                 list(storage._identity(parent)), security)
     except ChecklistReviewError:
         raise
-    except (storage.StorageError, win.Win32AdapterError, OSError, ValueError):
+    except (storage.StorageError, OSError, ValueError):
         raise ChecklistReviewError("managed_workspace_scope") from None
 
 
@@ -87,7 +95,7 @@ def _workspace_handle(path):
         attributes = storage._windows_info(handle).attributes
         if (
             not attributes & readonly.DIRECTORY or not readonly.plain(attributes)
-            or not storage._windows_path_matches(handle, path) or not win.volume_is_ntfs(handle)
+            or not storage._windows_path_matches(handle, path) or not storage._volume_is_ntfs(handle)
         ):
             raise ChecklistReviewError("managed_workspace_scope")
         storage._worktree(path, ())
@@ -96,18 +104,44 @@ def _workspace_handle(path):
         storage._close_windows(handle)
 
 
-def _check_security(security):
-    owner = win.process_default_owner_sid()
-    trusted = {owner, b"S-1-5-18", b"S-1-5-32-544"}
-    if (
-        security.owner_sid != owner
-        or not security.dacl_present
-        or security.dacl_is_null
-        or any(ace[0] != 1 and storage._sid_from_ace(ace) not in trusted for ace in security.aces)
-    ):
+def _check_security(handle):
+    owner, entries = storage._windows_acl(handle)
+    user = storage._win_user_sid()
+    trusted = {user, b"S-1-5-18", b"S-1-5-32-544"}
+    if owner != user or any(ace[0] != 1 and storage._sid_from_ace(ace) not in trusted for ace in entries):
         raise ChecklistReviewError("managed_file_permissions")
-    materials = [security.owner_sid, bytes(security.control_bits), bytes([security.acl_revision]), *security.aces]
-    return sha256(b"\0".join(materials)).hexdigest()
+    return sha256(b"\0".join((owner, *entries))).hexdigest()
+
+
+def _final_path(handle):
+    kernel = _native()
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = kernel.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
+    if not 0 < size < len(buffer) or not buffer.value.startswith(storage._DOS_PATH):
+        raise ChecklistReviewError("managed_file_scope")
+    return Path(buffer.value[len(storage._DOS_PATH):])
+
+
+def _read_bytes(handle):
+    kernel = _native()
+    buffer = ctypes.create_string_buffer(MAX_BYTES + 1)
+    read = wintypes.DWORD()
+    if not kernel.ReadFile(handle, buffer, len(buffer), ctypes.byref(read), None):
+        raise ChecklistReviewError("managed_file_unavailable")
+    return buffer.raw[:read.value]
+
+
+def _write_bytes(handle, data):
+    kernel = _native()
+    if not kernel.SetFilePointerEx(handle, 0, None, 0):
+        raise ChecklistReviewError("managed_effect_failed")
+    if data:
+        buffer = ctypes.create_string_buffer(data)
+        written = wintypes.DWORD()
+        if not kernel.WriteFile(handle, buffer, len(data), ctypes.byref(written), None) or written.value != len(data):
+            raise ChecklistReviewError("managed_effect_failed")
+    if not kernel.SetEndOfFile(handle) or not kernel.FlushFileBuffers(handle):
+        raise ChecklistReviewError("managed_effect_failed")
 
 
 def _default_stream_only(handle):
@@ -120,8 +154,8 @@ def _default_stream_only(handle):
         raise ChecklistReviewError("managed_file_streams")
 
 
-def _time(filetime):
-    return (filetime.dwHighDateTime << 32) | filetime.dwLowDateTime
+def _combine(low, high):
+    return (high << 32) | low
 
 
 @contextmanager
@@ -156,41 +190,39 @@ class Workspace:
     @contextmanager
     def _file(self, slot, *, extra=0, create=False):
         path = self.path / SLOTS[slot]
-        try:
-            handle = win._create_file(
-                str(path), win.GENERIC_READ | extra, win.FILE_SHARE_READ if not extra else 0,
-                win.CREATE_NEW if create else win.OPEN_EXISTING,
-                win.FILE_FLAG_OPEN_REPARSE_POINT | win.FILE_FLAG_BACKUP_SEMANTICS,
-                "managed_slot",
-            )
-        except win.Win32AdapterError as exc:
-            if not create and exc.code == win.ERROR_FILE_NOT_FOUND:
+        kernel = _native()
+        handle = kernel.CreateFileW(
+            storage._DOS_PATH + str(path), _READ | extra, 1 if not extra else 0,
+            None, _CREATE_NEW if create else _OPEN_EXISTING,
+            storage._OPEN_REPARSE | storage._BACKUP_SEMANTICS, None,
+        )
+        if handle in (None, ctypes.c_void_p(-1).value):
+            if not create and ctypes.get_last_error() == _FILE_NOT_FOUND:
                 yield None
                 return
-            raise ChecklistReviewError("managed_file_unavailable") from None
+            raise ChecklistReviewError("managed_file_unavailable")
         try:
-            if win.final_path(handle) != str(path):
+            if str(_final_path(handle)) != str(path):
                 raise ChecklistReviewError("managed_file_scope")
             yield handle
-        except win.Win32AdapterError:
+        except (storage.StorageError, OSError):
             raise ChecklistReviewError("managed_file_unavailable") from None
         finally:
-            win.close_handle(handle)
+            storage._close_windows(handle)
 
     def _inspect(self, handle):
         if handle is None:
             return FileState(None, None)
-        info = win._file_information(handle)
+        info = storage._windows_info(handle)
         if (
-            not win.is_regular_file(handle) or info.nNumberOfLinks != 1
-            or info.dwVolumeSerialNumber != self.identity[0]
-            or info.dwFileAttributes & 0x1 or not readonly.plain(info.dwFileAttributes)
+            info.attributes & (readonly.DIRECTORY | 0x1) or info.links != 1
+            or info.volume != self.identity[0] or not readonly.plain(info.attributes)
         ):
             raise ChecklistReviewError("managed_file_scope")
-        security = _check_security(win.capture_security(handle))
+        security = _check_security(handle)
         _default_stream_only(handle)
-        data = win.read_exact_bounded(handle, MAX_BYTES + 1)
-        if len(data) > MAX_BYTES or len(data) != win.file_size(handle):
+        data = _read_bytes(handle)
+        if len(data) > MAX_BYTES or len(data) != _combine(info.size_low, info.size_high):
             raise ChecklistReviewError("managed_file_size")
         try:
             data.decode("utf-8")
@@ -198,9 +230,9 @@ class Workspace:
             raise ChecklistReviewError("managed_file_encoding") from None
         return FileState(
             {
-                "identity": list(win.file_identity(handle)),
-                "created": _time(info.ftCreationTime),
-                "written": _time(info.ftLastWriteTime),
+                "identity": [info.volume, info.index_high, info.index_low],
+                "created": _combine(info.timestamps[0], info.timestamps[1]),
+                "written": _combine(info.timestamps[4], info.timestamps[5]),
                 "acl": security,
                 "size": len(data),
                 "digest": sha256(data).hexdigest(),
@@ -209,7 +241,7 @@ class Workspace:
         )
 
     def inspect(self, slot, *, action=None):
-        access = _DELETE if action == "remove" else win.GENERIC_WRITE if action == "replace" else 0
+        access = _DELETE if action == "remove" else _WRITE if action == "replace" else 0
         with self._file(slot, extra=access) as handle:
             return self._inspect(handle)
 
@@ -229,7 +261,7 @@ class Workspace:
             if observed.data is not None:
                 raise ChecklistReviewError("managed_effect_unverified")
             return observed
-        with self._file(slot, extra=win.GENERIC_WRITE, create=expected is None) as handle:
+        with self._file(slot, extra=_WRITE, create=expected is None) as handle:
             if handle is None:
                 raise ChecklistReviewError("managed_file_changed")
             current = self._inspect(handle)
@@ -239,12 +271,7 @@ class Workspace:
                 record_created(current.stamp)
             elif current.stamp != expected:
                 raise ChecklistReviewError("managed_file_changed")
-            pointer = ctypes.c_longlong(0)
-            if not win._K32.SetFilePointerEx(handle, 0, ctypes.byref(pointer), 0):
-                raise ChecklistReviewError("managed_effect_failed")
-            win.write_all(handle, desired)
-            if not _native().SetEndOfFile(handle) or not win._K32.FlushFileBuffers(handle):
-                raise ChecklistReviewError("managed_effect_failed")
+            _write_bytes(handle, desired)
         observed = self.inspect(slot)
         if (
             observed.data != desired or observed.stamp["identity"] != current.stamp["identity"]
