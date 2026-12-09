@@ -256,6 +256,9 @@ class RunTimeline:
         checkpoint: Optional[CheckpointRef] = None,
         resume_from: Optional[CheckpointRef] = None,
         resume_details: tuple[str, ...] = (),
+        managed_active: Optional[CheckpointRef] = None,
+        managed_pending: Optional[CheckpointRef] = None,
+        managed_checkpoints: tuple[CheckpointRef, ...] = (),
     ) -> None:
         self.run_id = summary.run_id
         self.summary = summary
@@ -266,6 +269,9 @@ class RunTimeline:
         self.checkpoint = checkpoint
         self.resume_from = resume_from
         self.resume_details = resume_details
+        self.managed_active = managed_active
+        self.managed_pending = managed_pending
+        self.managed_checkpoints = managed_checkpoints
         self._details = dict(details)
         self._index = {row.event_id: position for position, row in enumerate(rows)}
 
@@ -481,6 +487,41 @@ def _stage_history(view: RunView) -> Optional[list]:
     return history if isinstance(history, list) else None
 
 
+_MANAGED_STAGES = {
+    "managed_registered": "Workspace registration",
+    "managed_intent": "File operation intent",
+    "managed_retry": "File recovery confirmed",
+    "managed_reconciled": "Interrupted file state reconciled",
+    "managed_slot_intent": "File effect started",
+    "managed_slot_created": "File identity recorded",
+    "managed_slot_done": "File state observed",
+    "managed_result": "File operation result",
+    "managed_conflict": "File operation refused",
+}
+
+
+def _managed_state(view: RunView) -> tuple:
+    active = None
+    checkpoints = []
+    pending = {}
+    for event in view.events:
+        if event.step != "attempt" or event.record.get("version") != 1:
+            continue
+        operation = event.record.get("operation")
+        target = event.target_event_id
+        if not isinstance(operation, str) or not isinstance(target, str):
+            continue
+        checkpoint = CheckpointRef(view.run.run_id, target)
+        if event.kind == "managed_intent":
+            pending[operation] = checkpoint
+        elif event.kind == "managed_result" and event.status == "completed" and operation in pending:
+            pending.pop(operation)
+            active = checkpoint
+            if event.record.get("action") == "output" and checkpoint not in checkpoints:
+                checkpoints.append(checkpoint)
+    return active, next(iter(pending.values()), None), tuple(checkpoints)
+
+
 def _build_timeline(store: ReviewStore, info: RunInfo, *, checkpoint_id: Optional[str] = None) -> RunTimeline:
     try:
         view = store.project_run(info.run_id, checkpoint_id=checkpoint_id)
@@ -574,10 +615,16 @@ def _build_timeline(store: ReviewStore, info: RunInfo, *, checkpoint_id: Optiona
             f"Local model {model_tag} ({_field(profile, 'expected_digest')})",
             f"Settings {_text(settings)}",
         )
+    active, pending, managed_checkpoints = _managed_state(view)
+    if active is not None:
+        facts += (f"Working review checkpoint: {active.event_id}",)
+    if pending is not None:
+        facts += (f"Managed files need reconciliation at checkpoint {pending.event_id}.",)
     checkpoint = CheckpointRef(info.run_id, checkpoint_id) if checkpoint_id is not None else None
     return RunTimeline(
         summary, decision, tuple(items), tuple(rows), details, facts,
         checkpoint=checkpoint, resume_from=source, resume_details=resume_details,
+        managed_active=active, managed_pending=pending, managed_checkpoints=managed_checkpoints,
     )
 
 
@@ -617,6 +664,8 @@ def _links(event: Event, context: _Context) -> tuple[Link, ...]:
             value = event.record.get(key)
             if isinstance(value, str):
                 pairs.append((label, value))
+    elif event.step == "attempt" and event.kind in _MANAGED_STAGES and event.target_event_id:
+        pairs.append(("Source checkpoint", event.target_event_id))
     return tuple(Link(label, event_id, event_id in context.event_ids) for label, event_id in pairs)
 
 
@@ -664,6 +713,12 @@ def _row(event: Event, context: _Context) -> Row:
             f" evidence {_field(record, 'evidence_assessment')};"
             f" {'superseded' if event.event_id in context.superseded else 'current'}; {_field(record, 'record_kind')}"
         )
+    elif event.step == "attempt" and event.kind in _MANAGED_STAGES:
+        category, stage, actor = "Managed files", _MANAGED_STAGES[event.kind], "Operator"
+        action = _field(record, "action")
+        outcome = f"{event.status}; {action}" if action != "unknown" else event.status
+        if record.get("reason"):
+            outcome += f"; {_field(record, 'reason')}"
     else:
         category, stage, actor = "Unrecognized event", f"{event.step}/{event.kind}", "unknown"
         outcome = f"{event.status}; reason {event.reason_code or 'none'}"
@@ -956,6 +1011,32 @@ def _details(event: Event, row: Row, context: _Context) -> Details:
         else:
             sections.append(Section("Private note", (f"Note: [{note_status}]",)))
         sections.append(Section("Evidence status", (f"Case: [{context.case_status}]", f"Note: [{note_status}]")))
+    elif event.step == "attempt" and event.kind in _MANAGED_STAGES:
+        states = _nested(record, "states")
+        classifications = _nested(record, "observations")
+        conflicts = _nested(record, "conflicts")
+        observations = []
+        for slot in ("summary", "pending", "decision"):
+            if slot in conflicts:
+                observations.append(f"{slot}: {_field(conflicts, slot)}")
+            elif slot in states or slot in classifications:
+                state = states.get(slot)
+                value = _field(state, "digest") if isinstance(state, Mapping) else "absent" if slot in states else "unknown"
+                classification = _field(classifications, slot)
+                suffix = f" ({classification})" if classification != "unknown" else ""
+                observations.append(f"{slot}: {value}{suffix}")
+        sections.append(Section(
+            _MANAGED_STAGES[event.kind],
+            (
+                f"Action: {_field(record, 'action')}",
+                f"Status: {event.status}",
+                f"Operation: {_field(record, 'operation')}",
+                f"Slot: {_field(record, 'slot')}",
+                f"Effect evidence: {_field(record, 'effect')}",
+                f"Reason: {_field(record, 'reason')}",
+                *observations,
+            ),
+        ))
     else:
         sections.append(
             Section(

@@ -20,9 +20,9 @@ opens a row's details, which stay open while other rows are previewed. Close
 or Escape returns focus and scroll to the row where the details opened. Back
 (or Alt+Left) returns to the same item and then the same run.
 
-The window has no review action, persists nothing, and keeps private case
-text, model text, and notes inside the details pane, whose copy gestures are
-disabled so that text stays off the clipboard. The title shows the run ID only.
+The window renders saved evidence and delegates explicitly approved actions
+to separate workers. Private evidence stays in the details pane, whose copy
+gestures are disabled. The title shows the run ID only.
 """
 
 from __future__ import annotations
@@ -99,6 +99,8 @@ def launch(
     on_ready: Optional[Callable[["TimelineWindow"], None]] = None,
     checkpoint_loader: Optional[Callable[[CheckpointRef], RunTimeline]] = None,
     resume_launcher: Optional[Callable[[CheckpointRef], Callable[[], Optional[int]]]] = None,
+    rollback_preview: Optional[Callable[[CheckpointRef], tuple[str, Optional[str]]]] = None,
+    rollback_launcher: Optional[Callable[[CheckpointRef, str], Callable[[], Optional[int]]]] = None,
 ) -> int:
     """Open the window on the navigator's entry point and run until closed.
 
@@ -115,6 +117,7 @@ def launch(
             window = TimelineWindow(
                 root, snapshot, navigator, scale=UiScale(root, size),
                 checkpoint_loader=checkpoint_loader, resume_launcher=resume_launcher,
+                rollback_preview=rollback_preview, rollback_launcher=rollback_launcher,
             )
         except tk.TclError:
             raise ChecklistReviewError("timeline_display_unavailable") from None
@@ -175,6 +178,8 @@ class TimelineWindow:
         set_title: Optional[Callable[[str], None]] = None,
         checkpoint_loader: Optional[Callable[[CheckpointRef], RunTimeline]] = None,
         resume_launcher: Optional[Callable[[CheckpointRef], Callable[[], Optional[int]]]] = None,
+        rollback_preview: Optional[Callable[[CheckpointRef], tuple[str, Optional[str]]]] = None,
+        rollback_launcher: Optional[Callable[[CheckpointRef, str], Callable[[], Optional[int]]]] = None,
     ) -> None:
         self.root = root
         self.snapshot = snapshot
@@ -193,6 +198,9 @@ class TimelineWindow:
         self._windows_anchor = None
         self._checkpoint_loader = checkpoint_loader
         self._resume_launcher = resume_launcher
+        self._rollback_preview = rollback_preview
+        self._rollback_launcher = rollback_launcher
+        self._worker_action = "resume"
         self._replay_return: Optional[tuple[Navigator, float, Optional[int], Optional[int], float]] = None
         self._confirming_resume = False
         self._resume_poll: Optional[Callable[[], Optional[int]]] = None
@@ -343,6 +351,9 @@ class TimelineWindow:
             self.from_checkpoint_button = links.add(
                 scale.accessible_button(links, "From checkpoint", self.open_resume_source), visible=False,
             )
+            self.working_checkpoint_button = links.add(
+                scale.accessible_button(links, "Working review", self.open_working_checkpoint), visible=False,
+            )
         ttk.Label(page, text="Checklist items", style="Bold.TLabel").grid(
             row=5, column=0, sticky="w", pady=(scale.px(12), scale.px(2))
         )
@@ -377,6 +388,9 @@ class TimelineWindow:
             )
             self.resume_checkpoint_button = actions.add(
                 scale.accessible_button(actions, "Resume…", self.resume_checkpoint), visible=False,
+            )
+            self.rollback_button = actions.add(
+                scale.accessible_button(actions, "Roll back…", self.rollback_checkpoint), visible=False,
             )
             self.resume_status = WrapLabel(top, scale, text="", style="Muted.TLabel")
             self.resume_status.grid(row=3, column=0, sticky="ew")
@@ -598,6 +612,7 @@ class TimelineWindow:
             self._run_links.set_visible(
                 self.from_checkpoint_button, self.snapshot.resume_source(timeline.run_id) is not None,
             )
+            self._run_links.set_visible(self.working_checkpoint_button, timeline.managed_active is not None)
         tree = self.items_tree
         tree.delete(*tree.get_children())
         for item in timeline.items:
@@ -664,6 +679,12 @@ class TimelineWindow:
         source = timeline.checkpoint
         actions.set_visible(self.replay_checkpoint_button, source is None)
         actions.set_visible(self.resume_checkpoint_button, source is not None and self._resume_launcher is not None)
+        full = self.snapshot.timeline(timeline.run_id)
+        rollback_available = (
+            source in full.managed_checkpoints and self._rollback_preview is not None and self._rollback_launcher is not None
+        )
+        actions.set_visible(self.rollback_button, rollback_available)
+        self.rollback_button.configure(state="normal" if self._resume_poll is None else "disabled")
         children = self.snapshot.resumed_attempts(source) if source is not None else ()
         if children != tuple(self._resumed_links):
             for button in self._resumed_links.values():
@@ -799,6 +820,11 @@ class TimelineWindow:
         if source is not None:
             self._open_checkpoint(source)
 
+    def open_working_checkpoint(self) -> None:
+        source = self.nav.timeline.managed_active
+        if source is not None:
+            self._open_checkpoint(source)
+
     def open_resume_source(self) -> None:
         source = self.snapshot.resume_source(self.nav.timeline.run_id)
         if source is not None:
@@ -883,9 +909,43 @@ class TimelineWindow:
         except OSError:
             self._show_resume_status("Could not start Resume.")
             return
+        self._worker_action = "resume"
         self._show_resume_status("Running the linked attempt.")
         self._render_checkpoint_actions()
         self._resume_timer = self.root.after(150, self._check_resume)
+
+    def rollback_checkpoint(self) -> None:
+        source = self.nav.timeline.checkpoint
+        if source is None or self._rollback_preview is None or self._rollback_launcher is None:
+            return
+        if self._confirming_resume or self._resume_poll is not None:
+            return
+        self._confirming_resume = True
+        try:
+            details, token = self._rollback_preview(source)
+            if token is None:
+                messagebox.showwarning("Rollback unavailable", details, parent=self.root)
+                return
+            confirmed = messagebox.askyesno(
+                "Restore checkpoint",
+                f"{details}\n\nRestore these files and the working review?",
+                parent=self.root, default="no",
+            )
+            if not confirmed:
+                return
+            try:
+                self._resume_poll = self._rollback_launcher(source, token)
+            except OSError:
+                self._show_resume_status("Could not start rollback.")
+                return
+            self._worker_action = "rollback"
+            self._show_resume_status("Restoring the managed files.")
+            self._render_checkpoint_actions()
+            self._resume_timer = self.root.after(150, self._check_resume)
+        finally:
+            self._confirming_resume = False
+            if self._resume_poll is None and self.nav.timeline.checkpoint == source:
+                self.rollback_button.focus_force()
 
     def _check_resume(self) -> None:
         self._resume_timer = None
@@ -896,7 +956,12 @@ class TimelineWindow:
             self._resume_timer = self.root.after(150, self._check_resume)
             return
         self._resume_poll = None
-        if code == 0:
+        if self._worker_action == "rollback":
+            if code == 0:
+                message = "Rollback finished. Reopen the timeline to inspect the working review."
+            else:
+                message = "Rollback stopped. Reopen the timeline to inspect the file records and recovery preview."
+        elif code == 0:
             message = "Linked attempt finished. Reopen the timeline to inspect it."
         elif code == 3:
             message = "Linked attempt stopped or failed. Reopen the timeline for its saved status."

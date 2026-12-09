@@ -1056,7 +1056,7 @@ def test_list_works_in_a_process_where_tkinter_cannot_be_imported(tl02, tmp_path
 def test_timeline_is_registered_under_checklist_review_and_listed_in_the_parent_usage(monkeypatch, capsys):
     code, out, _ = tc(monkeypatch, capsys, "checklist-review", "--help")
     assert code == 0
-    assert "{save,run,show,review,timeline,resume}" in out
+    assert "{save,run,show,review,timeline,resume,managed-init,managed-output,rollback}" in out
     code, out, _ = tc(monkeypatch, capsys, "checklist-review", "--store", "x", "timeline", "--help")
     assert code == 0
     for flag in ("--run", "--item", "--event", "--checkpoint", "--list"):
@@ -1065,6 +1065,9 @@ def test_timeline_is_registered_under_checklist_review_and_listed_in_the_parent_
         "save": ("--workflow", "--model", "--model-digest"),
         "run": ("--workflow", "--case", "--confirm-local-runtime"),
         "resume": ("--run", "--checkpoint", "--confirm-local-runtime"),
+        "managed-init": ("--run", "--workspace", "--confirm"),
+        "managed-output": ("--run", "--checkpoint", "--confirm"),
+        "rollback": ("--run", "--checkpoint", "--confirm"),
         "show": ("--run", "--item", "--evidence"),
         "review": ("--target", "--finding", "--disposition", "--supersedes", "--note-file", "--active-seconds"),
     }

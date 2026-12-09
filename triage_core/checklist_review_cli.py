@@ -8,6 +8,7 @@ reason codes only and never echo case text, model text, notes, or paths.
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -44,7 +45,8 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
         help="Private local review store directory, outside shared, synced, and version-controlled folders",
     )
     actions = parser.add_subparsers(
-        dest="checklist_review_action", required=True, metavar="{save,run,show,review,timeline,resume}"
+        dest="checklist_review_action", required=True,
+        metavar="{save,run,show,review,timeline,resume,managed-init,managed-output,rollback}"
     )
 
     save = actions.add_parser("save", help="Freeze the workflow definition under a reference (creates the store if new)")
@@ -99,6 +101,26 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
         help="Confirm Ollama has cloud features disabled and the pinned model is local",
     )
 
+    managed_init = actions.add_parser("managed-init", help="Register a private Windows checklist output workspace")
+    managed_init.add_argument("--run", dest="run_id", required=True)
+    managed_init.add_argument(
+        "--workspace", required=True,
+        help="Private NTFS sibling named <store>-managed under Windows LocalAppData",
+    )
+    managed_init.add_argument("--confirm", action="store_true", help="Confirm this workspace is dedicated to the review")
+
+    for name, help_text in (
+        ("managed-output", "Preview or apply the saved review’s managed outputs"),
+        ("rollback", "Preview or confirm restoring a captured managed-file checkpoint"),
+    ):
+        operation = actions.add_parser(name, help=help_text)
+        operation.add_argument("--run", required=True, dest="run_id")
+        operation.add_argument(
+            "--checkpoint", required=name == "rollback", dest="checkpoint_id",
+            help="Exact source event. Managed output defaults to the working review.",
+        )
+        operation.add_argument("--confirm", metavar="PREVIEW-TOKEN", help="Apply the exact reviewed preview")
+
     timeline.add_argument(
         "--list",
         action="store_true",
@@ -122,6 +144,8 @@ def run(args: argparse.Namespace) -> int:
             return _timeline(args)
         if action == "resume":
             return _resume(args)
+        if action in ("managed-init", "managed-output", "rollback"):
+            return _managed(args)
     except ChecklistReviewError as exc:
         _emit([f"tc: error: checklist-review {action}: {exc.reason_code}"], sys.stderr)
         return EXIT_ERROR
@@ -244,6 +268,59 @@ def _resume(args: argparse.Namespace) -> int:
     return EXIT_OK if outcome.status in ("returned_valid", "returned_invalid") else EXIT_ATTEMPT_STOPPED
 
 
+def _managed(args: argparse.Namespace) -> int:
+    from triage_core import checklist_review_managed as managed
+
+    store_path = args.checklist_review_store
+    action = args.checklist_review_action
+    if action == "managed-init":
+        if not args.confirm:
+            raise ChecklistReviewError("managed_confirmation_required")
+        managed.register(store_path, args.run_id, args.workspace)
+        _emit(["Managed checklist workspace registered."])
+        return EXIT_OK
+    source = (
+        CheckpointRef(args.run_id, args.checkpoint_id)
+        if args.checkpoint_id is not None else managed.working_source(store_path, args.run_id)
+    )
+    mode = "output" if action == "managed-output" else "rollback"
+    if args.confirm:
+        outcome = managed.execute(store_path, source, mode, args.confirm)
+        _emit([f"Managed file operation: {outcome}"])
+        return EXIT_OK if outcome == "completed" else EXIT_ATTEMPT_STOPPED
+    preview, token = _managed_preview(store_path, source, mode)
+    _emit(preview.splitlines())
+    if not token:
+        return EXIT_ATTEMPT_STOPPED
+    _emit([f"Confirm with --confirm {token}"])
+    return EXIT_OK
+
+
+def _managed_preview(store_path, source, mode="rollback", *, compact=False):
+    from triage_core import checklist_review_managed as managed
+    from triage_core import checklist_review_timeline as timeline
+
+    plan = managed.preview(store_path, source, mode)
+    lines = [f"Run {source.run_id}", f"Checkpoint {source.event_id}"]
+    if plan.reason:
+        lines.append(f"Unavailable ({plan.reason})")
+        return "\n".join(lines), None
+    saved = timeline.load_checkpoint(store_path, source)
+    lines.append(f"Saved decision: {saved.decision.text}")
+    if plan.retry_of:
+        lines.append("Recovery of the interrupted operation. Verified files will be kept.")
+    for change in plan.files:
+        lines.append(f"{change.name} — {change.action}")
+        if compact and not change.reason:
+            current, desired = change.observed.split(",", 1)[0], change.desired.split(",", 1)[0]
+            lines.append(f"  Current {current} → checkpoint {desired}")
+        else:
+            lines.extend((f"  Expected {change.expected}", f"  Observed {change.observed}", f"  Target {change.desired}"))
+        if change.reason:
+            lines.append(f"  Conflict ({change.reason})")
+    return "\n".join(lines), plan.token
+
+
 def _timeline(args: argparse.Namespace) -> int:
     """Read-only inspection (CR-139). The timeline modules load only here."""
     usage = None
@@ -273,17 +350,28 @@ def _timeline(args: argparse.Namespace) -> int:
     except ImportError:
         raise ChecklistReviewError("timeline_display_unavailable") from None
     store_path = Path(args.checklist_review_store).absolute()
+    rollback_actions = {}
+    if os.name == "nt":
+        rollback_actions = {
+            "rollback_preview": lambda source: _managed_preview(store_path, source, compact=True),
+            "rollback_launcher": lambda source, token: _launch_operation(store_path, source, "rollback", "--confirm", token),
+        }
     return window.launch(
         snapshot, navigator,
         checkpoint_loader=lambda source: timeline.load_checkpoint(store_path, source),
         resume_launcher=lambda source: _launch_resume(store_path, source),
+        **rollback_actions,
     )
 
 
 def _launch_resume(store_path: Path, source: CheckpointRef) -> Callable[[], Optional[int]]:
+    return _launch_operation(store_path, source, "resume", "--confirm-local-runtime")
+
+
+def _launch_operation(store_path, source, action, *options):
     child = subprocess.Popen(
         [sys.executable, "-E", "-B", "-m", "triage_core.tc_cli", "checklist-review", "--store", str(store_path),
-         "resume", "--run", source.run_id, "--checkpoint", source.event_id, "--confirm-local-runtime"],
+         action, "--run", source.run_id, "--checkpoint", source.event_id, *options],
         cwd=Path(__file__).resolve().parent.parent,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
